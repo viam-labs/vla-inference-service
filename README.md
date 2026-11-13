@@ -356,8 +356,8 @@ backoff for up to `policy_ready_timeout_s`.
 | `action_space` | `joints` \| `delta-ee` \| `ee-pose` | `"joints"` | What the checkpoint speaks. `joints` is absolute joint angles written with `move_to_joint_positions`. `delta-ee` is a per-tick end-effector pose delta composed onto the measured `EndPosition` and written with `move_to_position` — `ee-pose` is absolute end-effector poses for one or more limbs, streamed through the motion service's teleop — see [`action_space`](#action_space). |
 | `policy_service` | string | required | Name of the `viam-labs:vla:policy` dependency. |
 | `arm` | string | required | Name of the Viam `arm` component to drive. |
-| `cameras` | object (feature key → camera name) | required | Must cover every key the policy reports in `specs.image_feature_keys`. |
-| `state_joint_indices` | array of integers | required under `action_space: "joints"` | Maps Viam joint order (base → end-effector) onto the state-vector position the checkpoint expects. Indices, not names — Viam joint names are not guaranteed to match LeRobot feature names. Rejected under `delta-ee`, which builds its state from `EndPosition`. |
+| `cameras` | object (feature key → camera name), or array of camera names | required | Must cover every key the policy reports in `specs.image_feature_keys`. An array is matched to the policy's image features by name (`-`/`.` → `_`) at start. |
+| `state_joint_indices` | array of integers | optional under `action_space: "joints"` when the checkpoint ships `meta/info.json`; resolved at start | Maps Viam joint order (base → end-effector) onto the state-vector position the checkpoint expects. Indices, not names — Viam joint names are not guaranteed to match LeRobot feature names. Rejected under `delta-ee`, which builds its state from `EndPosition`. |
 | `gripper` | object | `{"type": "none"}` | Discriminated union — three variants, see below. |
 | `task` | string | `""` | Default task instruction; overridable per `start` call. |
 | `fps` | number | `10.0` | Control loop rate. |

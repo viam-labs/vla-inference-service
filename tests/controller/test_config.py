@@ -23,6 +23,7 @@ from vla.controller.config import (
     ConfigError,
     ControllerConfig,
     SafetyConfig,
+    check_joint_limits_len,
 )
 from vla.controller.gripper import GRIPPER_TYPES, make_gripper_adapter
 
@@ -131,9 +132,8 @@ def test_requires_at_least_one_camera():
         ControllerConfig.parse({**BASE, "cameras": {}})
 
 
-def test_requires_state_joint_indices():
-    with pytest.raises(ConfigError, match="state_joint_indices"):
-        ControllerConfig.parse({k: v for k, v in BASE.items() if k != "state_joint_indices"})
+def test_empty_state_joint_indices_parses_to_empty():
+    assert ControllerConfig.parse({**BASE, "state_joint_indices": []}).state_joint_indices == []
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +207,6 @@ def test_rejects_stream_arm_write_with_delta_ee():
 def test_rejects_duplicate_joint_indices():
     with pytest.raises(ConfigError, match="duplicate"):
         ControllerConfig.parse({**BASE, "state_joint_indices": [0, 1, 1]})
-
-
-def test_rejects_empty_joint_indices():
-    with pytest.raises(ConfigError, match="state_joint_indices"):
-        ControllerConfig.parse({**BASE, "state_joint_indices": []})
 
 
 def test_state_joint_indices_reordering_is_preserved():
@@ -708,11 +703,6 @@ def test_delta_ee_rejects_leftover_state_joint_indices():
         ControllerConfig.parse({**DELTA_EE_BASE, "state_joint_indices": [0, 1, 2]})
 
 
-def test_joints_still_requires_state_joint_indices():
-    with pytest.raises(ConfigError, match="state_joint_indices is required"):
-        ControllerConfig.parse({k: v for k, v in BASE.items() if k != "state_joint_indices"})
-
-
 @pytest.mark.parametrize("gripper_type", [t for t in GRIPPER_TYPES if t != "none"])
 def test_delta_ee_rejects_every_gripper_variant(gripper_type):
     with pytest.raises(ConfigError, match="no gripper channel"):
@@ -1120,3 +1110,36 @@ def test_ee_pose_rejects_non_do_command_limb_gripper():
     raw["limbs"][0]["gripper"]["type"] = "arm_joint"
     with pytest.raises(ConfigError, match="do_command"):
         ControllerConfig.parse(raw)
+
+
+def test_cameras_as_a_list_parses_and_declares_dependencies():
+    cfg = ControllerConfig.parse({**BASE, "cameras": ["overhead-cam", "wrist-cam"]})
+    assert cfg.cameras_inferred
+    assert cfg.cameras == {"overhead-cam": "overhead-cam", "wrist-cam": "wrist-cam"}
+    assert {"overhead-cam", "wrist-cam"} <= set(cfg.dependencies())
+
+
+def test_cameras_as_a_dict_is_not_inferred():
+    assert not ControllerConfig.parse(BASE).cameras_inferred
+
+
+def test_empty_camera_list_is_refused():
+    with pytest.raises(ConfigError, match="cameras"):
+        ControllerConfig.parse({**BASE, "cameras": []})
+
+
+def test_state_joint_indices_may_be_omitted_for_joints():
+    cfg = ControllerConfig.parse({k: v for k, v in BASE.items() if k != "state_joint_indices"})
+    assert cfg.state_joint_indices == []
+
+
+def test_joint_limits_with_omitted_indices_parse_and_are_checked_later():
+    raw = {k: v for k, v in BASE.items() if k != "state_joint_indices"}
+    cfg = ControllerConfig.parse({**raw, "safety": {"joint_limits_degs": [[-90, 90]] * 6}})
+    assert cfg.state_joint_indices == []
+
+
+def test_check_joint_limits_len_counts_an_arm_joint_gripper():
+    check_joint_limits_len([[-90, 90]] * 6, 5, "arm_joint")  # 5 joints + 1 degree gripper
+    with pytest.raises(ConfigError, match="expected 5"):
+        check_joint_limits_len([[-90, 90]] * 6, 5, "none")
