@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from ..config_util import ConfigError
-from .backend import PolicySpecs, resolve_image_feature_keys
+from .backend import PolicySpecs, read_dataset_info, resolve_image_feature_keys
 from .prefix import normalize_prefix_length
 
 LOGGER = logging.getLogger(__name__)
@@ -149,7 +149,8 @@ class LeRobotBackend:
         self._time_axis = cfg.type in _TIME_AXIS_POLICIES
         self._warned_repeat = False
         self._specs = self._build_specs(
-            cfg, policy, supports_rtc, preprocessor, resolved_device, unused_image_features
+            cfg, policy, supports_rtc, preprocessor, resolved_device, unused_image_features,
+            info=read_dataset_info(checkpoint_dir),
         )
 
     @staticmethod
@@ -261,7 +262,8 @@ class LeRobotBackend:
         return [height, width]
 
     def _build_specs(
-        self, cfg, policy, supports_rtc, preprocessor, device, unused_image_features
+        self, cfg, policy, supports_rtc, preprocessor, device, unused_image_features,
+        *, info: dict | None = None,
     ) -> PolicySpecs:
         input_features = {k: list(v.shape) for k, v in cfg.input_features.items()}
         output_features = {k: list(v.shape) for k, v in cfg.output_features.items()}
@@ -304,6 +306,7 @@ class LeRobotBackend:
             relative_actions=self._detect_relative_actions(preprocessor),
             device=device,
             dtype=dtype,
+            **(info or {}),
         )
 
     @property
