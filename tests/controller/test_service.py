@@ -1756,6 +1756,53 @@ async def test_controller_runs_when_policy_declares_more_cameras_than_are_mapped
     assert len(arm.moves) >= 1
 
 
+async def test_inferred_wiring_end_to_end_through_the_policy_service(tmp_path):
+    from viam.utils import dict_to_struct, struct_to_dict
+
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_text("{}")
+    n = 6
+    policy = VLAPolicy("p")
+    policy._backend_factory = lambda: FakePolicyBackend(
+        action_dim=n,
+        state_dim=n,
+        n_action_steps=4,
+        camera_keys=["observation.images.top_cam"],
+        info={"fps": 50.0, "state_names": [f"joint_{i}" for i in range(n)]},
+    )
+    policy_attrs = Struct()
+    policy_attrs.update({"model_path": str(tmp_path)})
+    policy.reconfigure(
+        ServiceConfig(
+            name="p",
+            api="rdk:service:generic",
+            model="viam-labs:vla:policy",
+            attributes=policy_attrs,
+        ),
+        {},
+    )
+    await policy.await_ready()
+
+    # The wire contract: what a real gRPC hop does to the specs dict.
+    specs = struct_to_dict(dict_to_struct(await policy.do_command({"command": "specs"})))
+    assert isinstance(specs["state_names"], list)
+    assert all(isinstance(x, str) for x in specs["state_names"])
+    assert specs["fps"] == 50.0
+
+    arm = FakeArm(positions=[0.0] * n)
+    svc = _svc(
+        config=_config(cameras=["top-cam"], state_joint_indices=[]),
+        deps=_deps(policy=policy, arm=arm, **{"top-cam": FakeCamera()}),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "running", "error")
+    assert status["state"] == "running"
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert svc._cfg.cameras == {"observation.images.top_cam": "top-cam"}
+    assert svc._cfg.state_joint_indices == list(range(n))
+
+
 async def test_stop_cancels_a_background_inference_not_on_the_call_stack():
     """The background inference is not always on the loop task's own await
     stack -- a request `poll()` fired while the plan still runs is not
