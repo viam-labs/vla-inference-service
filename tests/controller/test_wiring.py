@@ -1,0 +1,54 @@
+import pytest
+
+from vla.controller.wiring import WiringError, resolve_cameras, resolve_state_indices
+
+
+def test_cameras_match_by_normalized_name():
+    keys = ["observation.images.overhead_cam", "observation.images.wrist_cam"]
+    assert resolve_cameras(keys, ["wrist-cam", "overhead-cam"]) == {
+        "observation.images.overhead_cam": "overhead-cam",
+        "observation.images.wrist_cam": "wrist-cam",
+    }
+
+
+def test_camera_with_no_match_fails_naming_both_sides():
+    with pytest.raises(WiringError, match=r"observation.images.top.*\['cam'\]"):
+        resolve_cameras(["observation.images.top"], ["cam"])
+
+
+def test_ambiguous_camera_match_fails():
+    with pytest.raises(WiringError, match="ambiguous"):
+        resolve_cameras(["observation.images.a_b"], ["a-b", "a.b"])
+
+
+def test_single_segment_names_map_to_leading_joints():
+    assert resolve_state_indices([f"joint_{i}" for i in range(6)], arm="xarm", gripper_name=None) == [0, 1, 2, 3, 4, 5]
+
+
+def test_arm_plus_gripper_names_map_arm_joints_only():
+    names = [f"my.arm.joint_{i}" for i in range(6)] + ["g.position"]
+    assert resolve_state_indices(names, arm="my.arm", gripper_name="g") == [0, 1, 2, 3, 4, 5]
+
+
+def test_trailing_gripper_name_must_match_configured_gripper():
+    names = [f"xarm.joint_{i}" for i in range(6)] + ["other.position"]
+    with pytest.raises(WiringError, match="gripper"):
+        resolve_state_indices(names, arm="xarm", gripper_name="g")
+
+
+def test_gripper_in_names_but_none_configured_fails():
+    names = [f"xarm.joint_{i}" for i in range(6)] + ["g.position"]
+    with pytest.raises(WiringError, match="gripper"):
+        resolve_state_indices(names, arm="xarm", gripper_name=None)
+
+
+def test_multi_arm_layout_is_refused():
+    names = [f"left.joint_{i}" for i in range(6)] + [f"right.joint_{i}" for i in range(6)]
+    with pytest.raises(WiringError, match="not supported"):
+        resolve_state_indices(names, arm="left", gripper_name=None)
+
+
+@pytest.mark.parametrize("missing", [None, 0, []])
+def test_missing_names_explain_the_fix(missing):
+    with pytest.raises(WiringError, match="info.json"):
+        resolve_state_indices(missing, arm="xarm", gripper_name=None)
