@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -50,6 +52,12 @@ class PolicySpecs:
     relative_actions: bool
     device: str
     dtype: str
+    # From the dataset's LeRobot-native meta/info.json when the training
+    # script shipped it beside config.json; None otherwise. The controller
+    # uses the names to infer its wiring (vla.controller.wiring).
+    fps: float | None = None
+    state_names: list[str] | None = None
+    action_names: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         # dataclasses.asdict rather than hand-enumerating fields: a field
@@ -57,6 +65,29 @@ class PolicySpecs:
         # otherwise silently never reach the wire response or the
         # controller, with no test catching the omission.
         return dataclasses.asdict(self)
+
+
+def read_dataset_info(checkpoint_dir) -> dict[str, Any]:
+    """`fps`, `state_names`, `action_names` from a shipped meta/info.json, else {}.
+
+    `meta/info.json` is where the training script puts it; a bare
+    `info.json` at the root is accepted too. Only keys actually present are
+    returned, so the caller can splat this into PolicySpecs.
+    """
+    root = Path(checkpoint_dir)
+    path = next((p for p in (root / "meta" / "info.json", root / "info.json") if p.is_file()), None)
+    if path is None:
+        return {}
+    info = json.loads(path.read_text())
+    out: dict[str, Any] = {}
+    if "fps" in info:
+        out["fps"] = float(info["fps"])
+    features = info.get("features", {})
+    for key, field_name in (("observation.state", "state_names"), ("action", "action_names")):
+        names = features.get(key, {}).get("names")
+        if isinstance(names, list):
+            out[field_name] = [str(n) for n in names]
+    return out
 
 
 def resolve_image_feature_keys(
