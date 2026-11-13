@@ -1119,6 +1119,11 @@ def test_cameras_as_a_list_parses_and_declares_dependencies():
     assert {"overhead-cam", "wrist-cam"} <= set(cfg.dependencies())
 
 
+def test_duplicate_camera_names_are_refused():
+    with pytest.raises(ConfigError, match="more than once"):
+        ControllerConfig.parse({**BASE, "cameras": ["cam-a", "cam-a"]})
+
+
 def test_cameras_as_a_dict_is_not_inferred():
     assert not ControllerConfig.parse(BASE).cameras_inferred
 

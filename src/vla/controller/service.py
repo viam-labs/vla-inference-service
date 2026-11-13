@@ -80,7 +80,17 @@ from viam.services.generic import Generic
 from viam.utils import struct_to_dict
 
 from ..wire import decode_matrix, encode_vector
-from .config import DELTA_EE, DELTA_EE_ACTION_DIM, DELTA_EE_STATE_DIM, EE_POSE, POSE_DIM, ControllerConfig
+from vla.config_util import ConfigError
+
+from .config import (
+    DELTA_EE,
+    DELTA_EE_ACTION_DIM,
+    DELTA_EE_STATE_DIM,
+    EE_POSE,
+    POSE_DIM,
+    ControllerConfig,
+    check_joint_limits_len,
+)
 from .ee_pose import Limbs
 from .gripper import GripperAdapter, GripperWriter, NoGripper, make_gripper_adapter
 from .inference_loop import InferenceLoop
@@ -89,6 +99,7 @@ from .pose import orientation_vector, state_compose, state_rotation
 from .reference_buffer import ReferenceBuffer
 from .safety import CartesianSafetyLayer, SafetyLayer
 from .trajectory import _CLOSE_TIMEOUT_S, ArmStream
+from .wiring import resolve_cameras, resolve_state_indices
 from .units import to_degrees, to_working
 
 # Policy `status`/`specs` are cheap lookups, but a busy policy server can be slow
@@ -190,6 +201,8 @@ class VLAController(Generic, EasyResource):
     def __init__(self, name: str):
         super().__init__(name)
         self._cfg: ControllerConfig | None = None
+        # As parsed, before start-time wiring; every run resolves from this.
+        self._parsed_cfg: ControllerConfig | None = None
         self._deps: Mapping[str, Any] = {}
         self._state = "idle"
         self._last_error: str | None = None
@@ -271,7 +284,7 @@ class VLAController(Generic, EasyResource):
                 self._halt(old_arm, old_stream, self._cfg.rpc_timeout_s)
             )
 
-        self._cfg = ControllerConfig.parse(struct_to_dict(config.attributes))
+        self._cfg = self._parsed_cfg = ControllerConfig.parse(struct_to_dict(config.attributes))
         self._deps = {self._key(k): v for k, v in dependencies.items()}
         self._specs = None
         self._buffer = None
@@ -769,6 +782,41 @@ class VLAController(Generic, EasyResource):
             )
         return sizes
 
+    @staticmethod
+    def _resolve_wiring(
+        cfg: ControllerConfig, specs: dict[str, Any], gripper: GripperAdapter
+    ) -> ControllerConfig:
+        """Fill what the operator left unset from the policy's specs (vla.controller.wiring)."""
+        trained_fps = specs.get("fps")
+        if trained_fps and abs(float(trained_fps) - cfg.fps) > 1e-6:
+            LOGGER.warning(
+                "policy was trained at %g fps; controller runs at %g fps (not overridden)",
+                float(trained_fps),
+                cfg.fps,
+            )
+        changes: dict[str, Any] = {}
+        if cfg.cameras_inferred:
+            changes["cameras"] = resolve_cameras(
+                list(specs["image_feature_keys"]), list(cfg.cameras)
+            )
+            changes["cameras_inferred"] = False
+        if cfg.action_space not in (DELTA_EE, EE_POSE) and not cfg.state_joint_indices:
+            indices = resolve_state_indices(
+                specs.get("state_names"),
+                arm=cfg.arm,
+                gripper_name=gripper.dependency_name if gripper.has_normalized_tail else None,
+                arm_joint_index=gripper.arm_joint_index,
+            )
+            if cfg.safety.joint_limits_degs is not None:
+                try:
+                    check_joint_limits_len(
+                        cfg.safety.joint_limits_degs, len(indices), cfg.gripper.get("type", "none")
+                    )
+                except ConfigError as exc:
+                    raise RuntimeError(str(exc)) from exc
+            changes["state_joint_indices"] = indices
+        return dataclasses.replace(cfg, **changes) if changes else cfg
+
     async def _run(self) -> None:
         cfg = self._cfg
         try:
@@ -780,6 +828,7 @@ class VLAController(Generic, EasyResource):
             if ee_pose:
                 gripper = NoGripper()
                 self._gripper_writer = None
+                cfg = self._cfg = self._resolve_wiring(self._parsed_cfg, specs, gripper)
                 self._check_action_dim(specs, gripper)
                 image_sizes = self._image_sizes(specs)
                 # The same object Limbs counts clamps on: status.clamp_counts reads self._safety.
@@ -806,6 +855,7 @@ class VLAController(Generic, EasyResource):
             else:
                 gripper = make_gripper_adapter(cfg.gripper, self._deps)
                 self._gripper_writer = GripperWriter(gripper, cfg.rpc_timeout_s)
+                cfg = self._cfg = self._resolve_wiring(self._parsed_cfg, specs, gripper)
                 self._check_action_dim(specs, gripper)
                 image_sizes = self._image_sizes(specs)
 

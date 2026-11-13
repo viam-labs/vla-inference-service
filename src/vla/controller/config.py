@@ -703,7 +703,11 @@ class ControllerConfig:
         cameras_inferred = isinstance(cameras_raw, list)
         if cameras_inferred:
             # Names only; the feature-key mapping is resolved against specs at start.
-            cameras_raw = {as_str(n, "cameras[]"): n for n in cameras_raw}
+            names = [as_str(n, "cameras[]") for n in cameras_raw]
+            for n in names:
+                if names.count(n) > 1:
+                    raise ConfigError(f"cameras lists {n!r} more than once")
+            cameras_raw = {n: n for n in names}
         if not isinstance(cameras_raw, dict) or not cameras_raw:
             raise ConfigError("cameras must name at least one camera")
         cameras = {

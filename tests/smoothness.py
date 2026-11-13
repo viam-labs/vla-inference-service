@@ -292,7 +292,7 @@ def run_session(
         timing = {k: config.pop(k) for k in TIMING if k in config}
         svc.reconfigure(_config(fps=fps, **config), {"p": policy, "a": arm, "cam": FakeCamera()})
         # Fixed by parse(), so set on the parsed config.
-        svc._cfg = replace(svc._cfg, **timing)
+        svc._cfg = svc._parsed_cfg = replace(svc._cfg, **timing)
         await svc.do_command({"command": "start", "task": "t"})
         await asyncio.sleep(duration_s)
         status = await svc.do_command({"command": "status"})
