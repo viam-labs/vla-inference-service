@@ -2889,3 +2889,41 @@ async def test_start_after_reconfigure_waits_for_the_old_halt():
     # Nothing of the new run ran while the old arm.stop was in flight.
     between = events[events.index("stop_begin"):events.index("stop_end")]
     assert "move" not in between, events
+
+
+class _SlowSetGripper(FakeDoCommandGripper):
+    """A `set` that blocks like viam:ufactory:gripper's, past the preflight write."""
+
+    def __init__(self, delay_s, **kw):
+        super().__init__(**kw)
+        self.delay_s = delay_s
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def do_command(self, command, **kw):
+        if "set" in command and any("set" in c for c in self.commands):
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                await asyncio.sleep(self.delay_s)
+            finally:
+                self.in_flight -= 1
+        return await super().do_command(command, **kw)
+
+
+async def test_a_slow_gripper_write_does_not_stall_the_arm():
+    arm = FakeArm(positions=[0.0] * 5)
+    g = _SlowSetGripper(1.0, position=95.0)
+    svc = _svc(
+        config=_config(gripper=_DO_COMMAND_GRIPPER, rpc_timeout_s=5.0),
+        deps=_deps(policy=FakePolicyClient(action_dim=6, action_value=0.5), arm=arm, g=g),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: g.in_flight == 1, "a slow write in flight")
+    moves_at = len(arm.moves)
+    await asyncio.sleep(0.4)  # the write is still running
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running" and status["last_error"] == ""
+    assert len(arm.moves) - moves_at >= 3  # ticks kept moving the arm behind the write
+    assert g.max_in_flight == 1  # one write at a time; newer values waited, latest wins
