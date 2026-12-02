@@ -44,7 +44,7 @@ from viam.proto.common import Pose, PoseInFrame
 from viam.proto.service.motion import MoveRequest
 
 from .config import POSE_DIM, LimbConfig
-from .gripper import GripperAdapter
+from .gripper import GripperAdapter, GripperWriter
 from .observation import pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_delta, state_rotation
 from .safety import CartesianSafetyLayer, SafetyError
@@ -89,6 +89,9 @@ class Limbs:
         self._motion_name = motion_name
         self._arms = dict(arms)
         self._grippers = list(grippers)
+        # Grips are written in the background, latest wins, so a gripper whose
+        # `set` blocks until the jaws settle does not stall the teleop stream.
+        self._writers = [GripperWriter(g, rpc_timeout_s) for g in grippers]
         self._safety = safety
         self._start_limit_mm = start_limit_mm
         self._lead_limit_mm = lead_limit_mm
@@ -191,13 +194,16 @@ class Limbs:
                     self._rpc_s, f"teleop_move({limb.frame!r})",
                 )
                 for limb, pose in zip(self._limbs, commanded)
-            ),
-            *(_bounded(g.write(float(v)), self._rpc_s, "gripper write") for g, v in zip(self._grippers, grips)),
+            )
         )
+        for writer, value in zip(self._writers, grips):
+            await writer.submit(float(value))
         return clamped
 
     async def stop(self) -> None:
         """Best effort: end the teleop pipeline (a bare teleop_stop stops every limb in it), then stop every arm."""
+        for writer in self._writers:
+            writer.drop()
         try:
             await _bounded(self._motion.do_command({"teleop_stop": True}), self._rpc_s, "teleop_stop")
         except Exception:  # noqa: BLE001 - stopping must not raise

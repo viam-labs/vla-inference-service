@@ -175,3 +175,37 @@ async def test_grip_clip_is_counted_and_reported():
     target[18:] = [1.4, 0.5]
     assert await limbs.command(target, first=True) is True
     assert limbs._safety.clamp_counts["gripper"] == 1
+
+
+async def test_a_slow_grip_write_does_not_stall_the_teleop_stream():
+    import asyncio
+    import time
+
+    limbs, motion, grips, _ = _limbs()
+    slow = grips["lgrip"]
+    in_flight, sets = [0], []
+    inner = slow.do_command
+
+    async def blocking_set(command, **kw):
+        if "set" in command:  # like viam:ufactory:gripper: returns once the jaws settle
+            in_flight[0] += 1
+            sets.append(command["set"])
+            try:
+                await asyncio.sleep(0.5)
+            finally:
+                in_flight[0] -= 1
+        return await inner(command, **kw)
+
+    slow.do_command = blocking_set
+    await limbs.start()
+    row = await limbs.read_state()
+    t0 = time.monotonic()
+    for grip in (0.1, 0.2, 0.3, 0.4):
+        row[18] = grip
+        await limbs.command(row, first=grip == 0.1)
+    assert time.monotonic() - t0 < 0.25  # four ticks never waited on the 0.5 s write
+    assert sum("teleop_move" in c for c in motion.commands) == 8
+    assert in_flight[0] == 1 and sets == [pytest.approx(90.0)]  # one write at a time
+    await asyncio.sleep(1.2)
+    assert sets == [pytest.approx(90.0), pytest.approx(60.0)]  # then only the newest value
+    await limbs.stop()

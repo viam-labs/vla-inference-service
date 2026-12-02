@@ -24,6 +24,7 @@ zero-DOF model, so it carries no aperture at all for any driver here.
 from __future__ import annotations
 
 import abc
+import asyncio
 import math
 from typing import Any, Mapping
 
@@ -249,6 +250,61 @@ class DoCommandGripper(GripperAdapter):
             self._closed_value - self._open_value
         )
         await self._gripper.do_command({"set": raw, **self._write_args})
+
+
+class GripperWriter:
+    """Writes a gripper from a background task, latest wins.
+
+    A driver whose `set` blocks until the jaws settle (viam:ufactory:gripper,
+    up to ~10 s) would stall every arm write behind it if the control tick
+    awaited the write. `submit` hands the value to a writer task instead: one
+    write in flight, a value that arrives meanwhile replaces the waiting one
+    (only the newest target matters). A failed or timed-out write is raised
+    by the next `submit` or `check`, so it stays fatal to the run.
+    """
+
+    def __init__(self, gripper: GripperAdapter, timeout_s: float) -> None:
+        self._gripper = gripper
+        self._timeout_s = timeout_s
+        self._pending: float | None = None
+        self._task: asyncio.Task | None = None
+        self._error: BaseException | None = None
+
+    def check(self) -> None:
+        """Raise the error a background write failed with, once."""
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
+
+    async def submit(self, value: float) -> None:
+        self.check()
+        self._pending = value
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+            # One yield lets the writer send its RPC now, in this tick, right
+            # after the arm move, rather than after the tick's pacing sleep.
+            await asyncio.sleep(0)
+
+    async def _run(self) -> None:
+        while self._pending is not None:
+            value, self._pending = self._pending, None
+            try:
+                await asyncio.wait_for(self._gripper.write(value), self._timeout_s)
+            except asyncio.TimeoutError:
+                self._error = TimeoutError(f"gripper write did not return within {self._timeout_s:.2f}s")
+                return
+            except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
+                self._error = exc
+                return
+
+    def drop(self) -> None:
+        """Forget a pending value and error and cancel an in-flight write: a
+        stale change must not fire after a stop, an error or a reconfigure."""
+        self._pending = None
+        self._error = None
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
 
 
 def make_gripper_adapter(

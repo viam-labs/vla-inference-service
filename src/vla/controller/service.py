@@ -82,7 +82,7 @@ from viam.utils import struct_to_dict
 from ..wire import decode_matrix, encode_vector
 from .config import DELTA_EE, DELTA_EE_ACTION_DIM, DELTA_EE_STATE_DIM, EE_POSE, POSE_DIM, ControllerConfig
 from .ee_pose import Limbs
-from .gripper import GripperAdapter, NoGripper, make_gripper_adapter
+from .gripper import GripperAdapter, GripperWriter, NoGripper, make_gripper_adapter
 from .inference_loop import InferenceLoop
 from .observation import ObservationBuilder, pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_rotation
@@ -227,10 +227,8 @@ class VLAController(Generic, EasyResource):
         # (sample_t, value) for the gripper channel, written once the arm
         # reaches that row's time; see _write_gripper.
         self._gripper_queue: deque[tuple[float, float]] = deque()
-        # The background writer that sends due gripper values; see _flush_gripper.
-        self._gripper_pending: float | None = None
-        self._gripper_writer: asyncio.Task | None = None
-        self._gripper_error: BaseException | None = None
+        # Sends due gripper values in the background; see _flush_gripper.
+        self._gripper_writer: GripperWriter | None = None
         self._stream: ArmStream | None = None
         self._stream_points_sent = 0
         # Every pacing and scheduling decision reads this, so the smoothness
@@ -781,6 +779,7 @@ class VLAController(Generic, EasyResource):
             arm = None
             if ee_pose:
                 gripper = NoGripper()
+                self._gripper_writer = None
                 self._check_action_dim(specs, gripper)
                 image_sizes = self._image_sizes(specs)
                 # The same object Limbs counts clamps on: status.clamp_counts reads self._safety.
@@ -806,6 +805,7 @@ class VLAController(Generic, EasyResource):
                     await self._preflight_gripper(adapter)
             else:
                 gripper = make_gripper_adapter(cfg.gripper, self._deps)
+                self._gripper_writer = GripperWriter(gripper, cfg.rpc_timeout_s)
                 self._check_action_dim(specs, gripper)
                 image_sizes = self._image_sizes(specs)
 
@@ -1212,43 +1212,20 @@ class VLAController(Generic, EasyResource):
             due = self._gripper_queue.popleft()[1]
         # A write that failed in the background is as fatal as one that failed
         # in the tick used to be; it surfaces here, on the next tick.
-        if self._gripper_error is not None:
-            error, self._gripper_error = self._gripper_error, None
-            raise error
-        if due is None:
+        writer = self._gripper_writer
+        if writer is None:  # ee-pose: each limb writes its own gripper
             return
-        # Hand the value to a writer task instead of awaiting the write: a
-        # driver whose `set` blocks until the jaws settle (viam:ufactory:gripper,
-        # up to ~10 s) would otherwise stall every arm write behind it. One
-        # write in flight; a value that arrives meanwhile replaces the waiting
-        # one (latest wins), since only the newest target matters.
-        self._gripper_pending = due
-        if self._gripper_writer is None or self._gripper_writer.done():
-            self._gripper_writer = asyncio.create_task(self._gripper_write_loop(gripper))
-            # One yield lets the writer send its RPC now, in this tick, right
-            # after the arm move, rather than after the tick's pacing sleep.
-            await asyncio.sleep(0)
-
-    async def _gripper_write_loop(self, gripper: GripperAdapter) -> None:
-        while self._gripper_pending is not None:
-            value, self._gripper_pending = self._gripper_pending, None
-            try:
-                await _bounded(gripper.write(value), self._cfg.rpc_timeout_s, "gripper write")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - re-raised on the loop's next tick
-                self._gripper_error = exc
-                return
+        if due is None:
+            writer.check()
+        else:
+            await writer.submit(due)
 
     def _drop_gripper_writes(self) -> None:
         """Forget queued and pending gripper values and cancel an in-flight write.
         A stale change must not fire after a stop, an error or a reconfigure."""
         self._gripper_queue.clear()
-        self._gripper_pending = None
-        self._gripper_error = None
-        if self._gripper_writer is not None and not self._gripper_writer.done():
-            self._gripper_writer.cancel()
-        self._gripper_writer = None
+        if self._gripper_writer is not None:
+            self._gripper_writer.drop()
 
     async def _wait_for_chunk(self, inference: InferenceLoop, gripper: GripperAdapter) -> None:
         """`inference.wait()`, writing queued gripper values as their rows come due.
