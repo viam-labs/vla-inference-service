@@ -691,9 +691,13 @@ than clamped: small excursions are calibration slop (so-101 calls 95 fully
 open while the servo reaches 100), but a large one means the configured
 endpoints do not describe this driver's scale at all.
 
-> The xarm config above is functionally correct but impractical in a 10 fps
-> loop: that driver polls until the jaw settles, up to 10 seconds, with no
-> way to opt out.
+> **Gripper writes don't hold up the arm.** The controller sends each `set` from
+> a background task, one at a time; a value that comes due while a write is in
+> flight replaces any still waiting (latest wins). So a driver that blocks until
+> the jaw settles, like the xarm one above (up to 10 seconds, with no way to opt
+> out), delays later gripper changes but never the arm's ticks. Each write is
+> still bounded by `rpc_timeout_s`, and a failed or timed-out write stops the run
+> on the next tick: for the xarm, set `rpc_timeout_s` above its settle time (12).
 
 **`none`** — no gripper channel.
 

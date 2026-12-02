@@ -225,6 +225,10 @@ class VLAController(Generic, EasyResource):
         # (sample_t, value) for the gripper channel, written once the arm
         # reaches that row's time; see _write_gripper.
         self._gripper_queue: deque[tuple[float, float]] = deque()
+        # The background writer that sends due gripper values; see _flush_gripper.
+        self._gripper_pending: float | None = None
+        self._gripper_writer: asyncio.Task | None = None
+        self._gripper_error: BaseException | None = None
         self._stream: ArmStream | None = None
         self._stream_points_sent = 0
         # Every pacing and scheduling decision reads this, so the smoothness
@@ -254,7 +258,7 @@ class VLAController(Generic, EasyResource):
         # the reset below drops the last reference to it.
         old_stream = self._stream if was_running else None
         self._stop_loop_sync()
-        self._gripper_queue.clear()
+        self._drop_gripper_writes()
         if old_arm is not None:
             # reconfigure is sync, so the stop is scheduled rather than awaited.
             # Cancelling the loop alone leaves the arm executing its last
@@ -455,7 +459,7 @@ class VLAController(Generic, EasyResource):
         self._starved_ticks = 0
         self._obs_gaps = []
         self._schedule = None
-        self._gripper_queue.clear()
+        self._drop_gripper_writes()
         self._state = "waiting_for_policy"
         # Ack immediately: waiting out policy_ready_timeout_s inline would
         # exceed the deadline most DoCommand callers use, so the "still
@@ -471,7 +475,7 @@ class VLAController(Generic, EasyResource):
         # a failure landing on "error") run first.
         was_active = self._state in ("waiting_for_policy", "running")
         self._stop_loop_sync()
-        self._gripper_queue.clear()
+        self._drop_gripper_writes()
         if self._task:
             try:
                 await self._task
@@ -496,7 +500,7 @@ class VLAController(Generic, EasyResource):
             self._stream_points_sent = self._stream.points_sent
             self._stream = None
         # Dropped with the loop: a stale change must not fire after the stop.
-        self._gripper_queue.clear()
+        self._drop_gripper_writes()
         await self._safe_stop_arm()
         if was_active and self._state != "error":
             self._state = "stopped"
@@ -864,7 +868,7 @@ class VLAController(Generic, EasyResource):
                 await self._stream.close()
                 self._stream_points_sent = self._stream.points_sent
                 self._stream = None
-            self._gripper_queue.clear()
+            self._drop_gripper_writes()
             await self._safe_stop_arm()
 
     async def _infer(self, builder: ObservationBuilder) -> tuple[np.ndarray, float]:
@@ -1146,8 +1150,45 @@ class VLAController(Generic, EasyResource):
         due = None
         while self._gripper_queue and self._gripper_queue[0][0] <= now:
             due = self._gripper_queue.popleft()[1]
-        if due is not None:
-            await _bounded(gripper.write(due), self._cfg.rpc_timeout_s, "gripper write")
+        # A write that failed in the background is as fatal as one that failed
+        # in the tick used to be; it surfaces here, on the next tick.
+        if self._gripper_error is not None:
+            error, self._gripper_error = self._gripper_error, None
+            raise error
+        if due is None:
+            return
+        # Hand the value to a writer task instead of awaiting the write: a
+        # driver whose `set` blocks until the jaws settle (viam:ufactory:gripper,
+        # up to ~10 s) would otherwise stall every arm write behind it. One
+        # write in flight; a value that arrives meanwhile replaces the waiting
+        # one (latest wins), since only the newest target matters.
+        self._gripper_pending = due
+        if self._gripper_writer is None or self._gripper_writer.done():
+            self._gripper_writer = asyncio.create_task(self._gripper_write_loop(gripper))
+            # One yield lets the writer send its RPC now, in this tick, right
+            # after the arm move, rather than after the tick's pacing sleep.
+            await asyncio.sleep(0)
+
+    async def _gripper_write_loop(self, gripper: GripperAdapter) -> None:
+        while self._gripper_pending is not None:
+            value, self._gripper_pending = self._gripper_pending, None
+            try:
+                await _bounded(gripper.write(value), self._cfg.rpc_timeout_s, "gripper write")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - re-raised on the loop's next tick
+                self._gripper_error = exc
+                return
+
+    def _drop_gripper_writes(self) -> None:
+        """Forget queued and pending gripper values and cancel an in-flight write.
+        A stale change must not fire after a stop, an error or a reconfigure."""
+        self._gripper_queue.clear()
+        self._gripper_pending = None
+        self._gripper_error = None
+        if self._gripper_writer is not None and not self._gripper_writer.done():
+            self._gripper_writer.cancel()
+        self._gripper_writer = None
 
     async def _wait_for_chunk(self, inference: InferenceLoop, gripper: GripperAdapter) -> None:
         """`inference.wait()`, writing queued gripper values as their rows come due.
