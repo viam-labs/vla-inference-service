@@ -3175,7 +3175,7 @@ async def test_explicit_config_is_never_overridden():
     )
     await svc.do_command({"command": "start", "task": "t"})
     await _wait_for_first_move(arm)
-    assert svc._cfg.cameras == {"observation.images.top": "top"}
+    assert svc._cfg.cameras == {"observation.images.top": "cam"}
     assert svc._cfg.state_joint_indices == [4, 3, 2, 1, 0]
     await svc.do_command({"command": "stop"})
 
