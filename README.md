@@ -208,7 +208,7 @@ the declared `input_features` shape; see
 [wire resolution](#wire-resolution-what-the-policy-consumes-not-what-it-declares).
 
 When the checkpoint directory contains LeRobot's `meta/info.json` (the training script
-ships it), `specs` also reports `fps`, `state_names` and `action_names`. The controller uses
+ships it), `specs` also reports `fps` and `state_names`. The controller uses
 them to infer `cameras` (given as a list of names) and `state_joint_indices` (omitted). It
 only warns when `fps` differs from its own, and never overrides it.
 

@@ -80,8 +80,6 @@ from viam.services.generic import Generic
 from viam.utils import struct_to_dict
 
 from ..wire import decode_matrix, encode_vector
-from vla.config_util import ConfigError
-
 from .config import (
     DELTA_EE,
     DELTA_EE_ACTION_DIM,
@@ -799,7 +797,6 @@ class VLAController(Generic, EasyResource):
             changes["cameras"] = resolve_cameras(
                 list(specs["image_feature_keys"]), list(cfg.cameras)
             )
-            changes["cameras_inferred"] = False
         if cfg.action_space not in (DELTA_EE, EE_POSE) and not cfg.state_joint_indices:
             indices = resolve_state_indices(
                 specs.get("state_names"),
@@ -808,12 +805,9 @@ class VLAController(Generic, EasyResource):
                 arm_joint_index=gripper.arm_joint_index,
             )
             if cfg.safety.joint_limits_degs is not None:
-                try:
-                    check_joint_limits_len(
-                        cfg.safety.joint_limits_degs, len(indices), cfg.gripper.get("type", "none")
-                    )
-                except ConfigError as exc:
-                    raise RuntimeError(str(exc)) from exc
+                check_joint_limits_len(
+                    cfg.safety.joint_limits_degs, len(indices), cfg.gripper.get("type", "none")
+                )
             changes["state_joint_indices"] = indices
         return dataclasses.replace(cfg, **changes) if changes else cfg
 

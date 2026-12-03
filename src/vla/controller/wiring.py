@@ -47,8 +47,6 @@ def resolve_state_indices(
     gripper_name: str | None,
     arm_joint_index: int | None = None,
 ) -> list[int]:
-    if gripper_name and arm_joint_index is not None:
-        raise ValueError("gripper_name and arm_joint_index are mutually exclusive")
     # Falsy, not `is None`: over a Viam DoCommand a missing value arrives as 0.
     if not state_names:
         raise WiringError(

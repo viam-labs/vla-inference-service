@@ -352,11 +352,11 @@ def test_build_specs_carries_dataset_info():
     cfg = _fake_cfg(image_keys=["observation.images.top"])
     specs = LeRobotBackend()._build_specs(
         cfg, _FakePolicy(), True, _fake_preprocessor(), "cpu", frozenset(),
-        info={"fps": 10.0, "state_names": ["joint_0"], "action_names": ["joint_0"]},
+        info={"fps": 10.0, "state_names": ["joint_0"]},
     )
     assert specs.fps == 10.0
     assert specs.state_names == ["joint_0"]
-    assert specs.to_dict()["action_names"] == ["joint_0"]
+    assert specs.to_dict()["state_names"] == ["joint_0"]
 
 
 def test_build_specs_without_info_leaves_fields_none():

@@ -70,11 +70,6 @@ def test_arm_joint_index_with_arm_prefixed_names_is_refused():
         resolve_state_indices(names, arm="xarm", gripper_name=None, arm_joint_index=5)
 
 
-def test_gripper_and_arm_joint_index_together_is_a_caller_bug():
-    with pytest.raises(ValueError):
-        resolve_state_indices(["joint_0"], arm="a", gripper_name="g", arm_joint_index=0)
-
-
 def test_arm_name_mismatch_is_named():
     names = [f"trained.arm.joint_{i}" for i in range(6)]
     with pytest.raises(WiringError, match=r"arm 'trained.arm' but the configured arm is 'xarm'"):

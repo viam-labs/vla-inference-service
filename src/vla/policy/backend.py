@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,8 +11,6 @@ from typing import Any
 import numpy as np
 
 from ..config_util import ConfigError
-
-LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,7 +57,6 @@ class PolicySpecs:
     # uses the names to infer its wiring (vla.controller.wiring).
     fps: float | None = None
     state_names: list[str] | None = None
-    action_names: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         # dataclasses.asdict rather than hand-enumerating fields: a field
@@ -71,28 +67,21 @@ class PolicySpecs:
 
 
 def read_dataset_info(checkpoint_dir) -> dict[str, Any]:
-    """`fps`, `state_names`, `action_names` from a shipped meta/info.json, else {}.
+    """`fps` and `state_names` from the meta/info.json the training script ships, else {}.
 
-    `meta/info.json` is where the training script puts it; a bare
-    `info.json` at the root is accepted too. Only keys actually present are
-    returned, so the caller can splat this into PolicySpecs.
+    Only keys actually present are returned, so the caller can splat this into PolicySpecs.
     """
-    root = Path(checkpoint_dir)
-    path = next((p for p in (root / "meta" / "info.json", root / "info.json") if p.is_file()), None)
-    if path is None:
+    path = Path(checkpoint_dir) / "meta" / "info.json"
+    if not path.is_file():
         return {}
     out: dict[str, Any] = {}
     try:
         info = json.loads(path.read_text())
         if "fps" in info:
             out["fps"] = float(info["fps"])
-        features = info.get("features", {})
-        for key, field_name in (("observation.state", "state_names"), ("action", "action_names")):
-            names = features.get(key, {}).get("names")
-            if isinstance(names, list):
-                out[field_name] = [str(n) for n in names]
-            elif names is not None:
-                LOGGER.debug("%s: %s names are not a flat list; skipping", path, key)
+        names = info.get("features", {}).get("observation.state", {}).get("names")
+        if isinstance(names, list):
+            out["state_names"] = [str(n) for n in names]
     except (ValueError, TypeError, AttributeError) as exc:
         raise ConfigError(f"{path}: malformed dataset info ({exc})") from exc
     return out

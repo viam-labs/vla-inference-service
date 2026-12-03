@@ -266,11 +266,11 @@ def test_unset_info_fields_are_falsy_after_struct_round_trip():
     rt = struct_to_dict(dict_to_struct(b.specs.to_dict()))
     # None crosses the wire as the null_value enum (0), not None: callers
     # must test truthiness, never `is None`.
-    assert not rt["fps"] and not rt["state_names"] and not rt["action_names"]
+    assert not rt["fps"] and not rt["state_names"]
 
 
 def test_set_info_fields_survive_struct_round_trip():
-    info = {"fps": 10.0, "state_names": ["joint_0"], "action_names": ["joint_0"]}
+    info = {"fps": 10.0, "state_names": ["joint_0"]}
     b = FakePolicyBackend(info=info)
     b.load("/fake", device="cpu", dtype="float32", rtc=None)
     rt = struct_to_dict(dict_to_struct(b.specs.to_dict()))
