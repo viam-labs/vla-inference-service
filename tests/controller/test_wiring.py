@@ -91,3 +91,8 @@ def test_no_image_features_fails():
 def test_feature_key_without_image_prefix_fails():
     with pytest.raises(WiringError, match="observation.state"):
         resolve_cameras(["observation.state"], ["cam"])
+
+
+def test_gripper_only_state_is_refused():
+    with pytest.raises(WiringError, match="no joints of arm 'xarm'"):
+        resolve_state_indices(["g.position"], arm="xarm", gripper_name="g")

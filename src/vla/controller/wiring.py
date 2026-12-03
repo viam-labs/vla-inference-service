@@ -88,6 +88,8 @@ def resolve_state_indices(
             f"state layout {state_names} is not supported by this controller "
             f"(one arm {arm!r} plus at most one gripper)"
         )
+    if not joints:
+        raise WiringError(f"policy state {state_names} has no joints of arm {arm!r}")
     if rest:
         if not gripper_name or not rest[0].startswith(f"{gripper_name}."):
             raise WiringError(
