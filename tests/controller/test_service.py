@@ -3038,6 +3038,18 @@ def _ee_deps(policy=None, motion=None):
     }
 
 
+async def test_ee_pose_infers_the_camera_map_from_a_list():
+    deps = {**_ee_deps(), "top": FakeCamera()}
+    svc = _svc(_ee_config(cameras=["top"]), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: any("teleop_move" in c for c in deps["mo"].commands), "a teleop move")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert svc._cfg.cameras == {"observation.images.top": "top"}
+    assert svc._cfg.state_joint_indices == svc._parsed_cfg.state_joint_indices
+
+
 async def test_ee_pose_runs_and_streams_both_limbs():
     deps = _ee_deps()
     svc = _svc(_ee_config(), deps)
@@ -3163,7 +3175,7 @@ async def test_explicit_config_is_never_overridden():
     )
     await svc.do_command({"command": "start", "task": "t"})
     await _wait_for_first_move(arm)
-    assert svc._cfg.cameras == {"observation.images.top": "cam"}
+    assert svc._cfg.cameras == {"observation.images.top": "top"}
     assert svc._cfg.state_joint_indices == [4, 3, 2, 1, 0]
     await svc.do_command({"command": "stop"})
 
