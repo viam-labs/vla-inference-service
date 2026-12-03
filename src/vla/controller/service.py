@@ -812,7 +812,8 @@ class VLAController(Generic, EasyResource):
         return dataclasses.replace(cfg, **changes) if changes else cfg
 
     async def _run(self) -> None:
-        cfg = self._cfg
+        # Drop the last run's resolved wiring: a start that fails to resolve must not show it.
+        cfg = self._cfg = self._parsed_cfg
         try:
             specs = await self._await_policy()
             self._specs = dict(specs)
@@ -848,8 +849,8 @@ class VLAController(Generic, EasyResource):
                     await self._preflight_gripper(adapter)
             else:
                 gripper = make_gripper_adapter(cfg.gripper, self._deps)
-                self._gripper_writer = GripperWriter(gripper, cfg.rpc_timeout_s)
                 cfg = self._cfg = self._resolve_wiring(self._parsed_cfg, specs, gripper)
+                self._gripper_writer = GripperWriter(gripper, cfg.rpc_timeout_s)
                 self._check_action_dim(specs, gripper)
                 image_sizes = self._image_sizes(specs)
 

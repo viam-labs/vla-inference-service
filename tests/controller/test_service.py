@@ -3205,6 +3205,25 @@ async def test_restart_re_resolves_against_fresh_specs():
     await svc.do_command({"command": "stop"})
 
 
+async def test_a_failed_re_resolve_leaves_no_stale_wiring_or_gripper_writer():
+    policy = FakePolicyClient(action_dim=6, state_names=[*(f"a.joint_{i}" for i in range(5)), "g.position"])
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(state_joint_indices=[], gripper=_DO_COMMAND_GRIPPER),
+        deps=_deps(policy=policy, arm=arm, g=FakeDoCommandGripper(position=95.0)),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert svc._cfg.state_joint_indices == [0, 1, 2, 3, 4]
+    policy.state_names = None  # another checkpoint, without meta/info.json
+    svc._gripper_writer = None
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_state(svc, "error")
+    assert svc._cfg is svc._parsed_cfg
+    assert svc._gripper_writer is None
+
+
 async def test_missing_state_names_refuse_to_start():
     policy = FakePolicyClient(action_dim=5, state_names=None)
     arm = FakeArm(positions=[0.0] * 6)
