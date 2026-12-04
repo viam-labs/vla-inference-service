@@ -428,8 +428,23 @@ def _parse_joint_limits(limits: Any) -> list[tuple[float, float]] | None:
     return parsed
 
 
+def check_joint_limits_len(limits, n_indices: int, gripper_type: str) -> None:
+    """One limit pair per action dimension in degrees: the joints, plus an arm_joint gripper.
+
+    The trailing pair exists only when the gripper channel is itself in degrees,
+    which is exactly the arm_joint case -- every other variant is normalized
+    [0, 1] and gets its own clamp in safety.py.
+    """
+    expected = n_indices + (1 if gripper_type == "arm_joint" else 0)
+    if len(limits) != expected:
+        raise ConfigError(
+            f"safety.joint_limits_degs has {len(limits)} entries, "
+            f"expected {expected} (one per action dimension in degrees)"
+        )
+
+
 def _parse_state_joint_indices(raw: Any, *, delta_ee: bool) -> list[int]:
-    """Parse `state_joint_indices`: required for joints, forbidden for delta-EE.
+    """Parse `state_joint_indices`: optional for joints, forbidden for delta-EE.
 
     Rejected rather than ignored under delta-EE. The field's whole job is to
     say which arm joints the observation vector is built from, and a delta-EE
@@ -448,7 +463,7 @@ def _parse_state_joint_indices(raw: Any, *, delta_ee: bool) -> list[int]:
 
     indices_raw = raw or []
     if not indices_raw:
-        raise ConfigError("state_joint_indices is required and must be non-empty")
+        return []  # resolved from the policy's specs.state_names at start (vla.controller.wiring)
     indices = [
         as_int(v, f"state_joint_indices[{i}]", minimum=0) for i, v in enumerate(indices_raw)
     ]
@@ -592,6 +607,7 @@ class ControllerConfig:
     cameras: dict[str, str]
     state_joint_indices: list[int]
     gripper: dict[str, Any] = field(default_factory=lambda: {"type": "none"})
+    cameras_inferred: bool = False
     task: str = ""
     fps: float = 10.0
     # Not configurable: parse() sets these two. Seconds a landing chunk takes
@@ -684,6 +700,14 @@ class ControllerConfig:
             arm = as_str(arm, "arm")
 
         cameras_raw = raw.get("cameras") or {}
+        cameras_inferred = isinstance(cameras_raw, list)
+        if cameras_inferred:
+            # Names only; the feature-key mapping is resolved against specs at start.
+            names = [as_str(n, "cameras[]") for n in cameras_raw]
+            for n in names:
+                if names.count(n) > 1:
+                    raise ConfigError(f"cameras lists {n!r} more than once")
+            cameras_raw = {n: n for n in names}
         if not isinstance(cameras_raw, dict) or not cameras_raw:
             raise ConfigError("cameras must name at least one camera")
         cameras = {
@@ -720,17 +744,8 @@ class ControllerConfig:
             raw.get("safety") or {}, fps=fps, action_space=action_space
         )
 
-        # The trailing gripper limit pair exists only when the gripper channel
-        # is itself in degrees, which is exactly the arm_joint case -- every
-        # other gripper variant is normalized [0, 1] and gets its own clamp in
-        # safety.py, not a degree-shaped joint limit.
-        if safety.joint_limits_degs is not None:
-            expected = len(indices) + (1 if gripper_type == "arm_joint" else 0)
-            if len(safety.joint_limits_degs) != expected:
-                raise ConfigError(
-                    f"safety.joint_limits_degs has {len(safety.joint_limits_degs)} entries, "
-                    f"expected {expected} (one per action dimension in degrees)"
-                )
+        if safety.joint_limits_degs is not None and indices:
+            check_joint_limits_len(safety.joint_limits_degs, len(indices), gripper_type)
 
         smooth_rows = as_int(
             raw.get("smooth_rows", 0 if (delta_ee or ee_pose) else 7), "smooth_rows", minimum=0
@@ -800,6 +815,7 @@ class ControllerConfig:
             cameras=cameras,
             state_joint_indices=indices,
             gripper=gripper,
+            cameras_inferred=cameras_inferred,
             task=as_str(raw.get("task", ""), "task"),
             fps=fps,
             blend_s=0.0 if delta_ee else 2.0 / fps,

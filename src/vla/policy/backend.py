@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -50,6 +52,11 @@ class PolicySpecs:
     relative_actions: bool
     device: str
     dtype: str
+    # From the dataset's LeRobot-native meta/info.json when the training
+    # script shipped it beside config.json; None otherwise. The controller
+    # uses the names to infer its wiring (vla.controller.wiring).
+    fps: float | None = None
+    state_names: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         # dataclasses.asdict rather than hand-enumerating fields: a field
@@ -57,6 +64,27 @@ class PolicySpecs:
         # otherwise silently never reach the wire response or the
         # controller, with no test catching the omission.
         return dataclasses.asdict(self)
+
+
+def read_dataset_info(checkpoint_dir) -> dict[str, Any]:
+    """`fps` and `state_names` from the meta/info.json the training script ships, else {}.
+
+    Only keys actually present are returned, so the caller can splat this into PolicySpecs.
+    """
+    path = Path(checkpoint_dir) / "meta" / "info.json"
+    if not path.is_file():
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        info = json.loads(path.read_text())
+        if "fps" in info:
+            out["fps"] = float(info["fps"])
+        names = info.get("features", {}).get("observation.state", {}).get("names")
+        if isinstance(names, list):
+            out["state_names"] = [str(n) for n in names]
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ConfigError(f"{path}: malformed dataset info ({exc})") from exc
+    return out
 
 
 def resolve_image_feature_keys(

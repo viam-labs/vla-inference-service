@@ -41,9 +41,11 @@ class FakePolicyBackend:
         state_dim: int | None = None,
         camera_keys: tuple[str, ...] = _DEFAULT_CAMERA_KEYS,
         n_obs_steps: int = 1,
+        info: dict | None = None,
     ) -> None:
         self._n_obs_steps = n_obs_steps
         self.last_obs: tuple[Any, Any] | None = None
+        self._info = info
         self._action_dim = action_dim
         # Defaults to action_dim only because that's a legitimate value for
         # a caller who doesn't care to distinguish them -- never assume the
@@ -101,6 +103,7 @@ class FakePolicyBackend:
             relative_actions=self._relative_actions,
             device=device,
             dtype=dtype,
+            **(self._info or {}),
         )
 
     @property

@@ -69,7 +69,11 @@ class FakePolicyClient:
         error="",
         action_value=0.0,
         state_dim=None,
+        fps=None,
+        state_names=None,
     ):
+        self.fps = fps
+        self.state_names = state_names
         self.action_dim = action_dim
         # Defaults to action_dim, matching FakePolicyBackend: for joints the
         # two are the same width. delta-ee is the first case where they are
@@ -122,6 +126,8 @@ class FakePolicyClient:
                 "rtc_enabled": False,
                 "relative_actions": self.relative,
                 "device": "cpu",
+                "fps": self.fps,
+                "state_names": self.state_names,
             }
         if name == "infer":
             self.infer_calls += 1
@@ -183,7 +189,7 @@ def _svc(config=None, deps=None, **timing):
     svc = VLAController("c")
     svc.reconfigure(config or _config(), deps or _deps())
     if timing:
-        svc._cfg = dataclasses.replace(svc._cfg, **timing)
+        svc._cfg = svc._parsed_cfg = dataclasses.replace(svc._cfg, **timing)
     return svc
 
 
@@ -1750,6 +1756,53 @@ async def test_controller_runs_when_policy_declares_more_cameras_than_are_mapped
     assert len(arm.moves) >= 1
 
 
+async def test_inferred_wiring_end_to_end_through_the_policy_service(tmp_path):
+    from viam.utils import dict_to_struct, struct_to_dict
+
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_text("{}")
+    n = 6
+    policy = VLAPolicy("p")
+    policy._backend_factory = lambda: FakePolicyBackend(
+        action_dim=n,
+        state_dim=n,
+        n_action_steps=4,
+        camera_keys=["observation.images.top_cam"],
+        info={"fps": 50.0, "state_names": [f"joint_{i}" for i in range(n)]},
+    )
+    policy_attrs = Struct()
+    policy_attrs.update({"model_path": str(tmp_path)})
+    policy.reconfigure(
+        ServiceConfig(
+            name="p",
+            api="rdk:service:generic",
+            model="viam-labs:vla:policy",
+            attributes=policy_attrs,
+        ),
+        {},
+    )
+    await policy.await_ready()
+
+    # The wire contract: what a real gRPC hop does to the specs dict.
+    specs = struct_to_dict(dict_to_struct(await policy.do_command({"command": "specs"})))
+    assert isinstance(specs["state_names"], list)
+    assert all(isinstance(x, str) for x in specs["state_names"])
+    assert specs["fps"] == 50.0
+
+    arm = FakeArm(positions=[0.0] * n)
+    svc = _svc(
+        config=_config(cameras=["top-cam"], state_joint_indices=[]),
+        deps=_deps(policy=policy, arm=arm, **{"top-cam": FakeCamera()}),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "running", "error")
+    assert status["state"] == "running"
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert svc._cfg.cameras == {"observation.images.top_cam": "top-cam"}
+    assert svc._cfg.state_joint_indices == list(range(n))
+
+
 async def test_stop_cancels_a_background_inference_not_on_the_call_stack():
     """The background inference is not always on the loop task's own await
     stack -- a request `poll()` fired while the plan still runs is not
@@ -2985,6 +3038,18 @@ def _ee_deps(policy=None, motion=None):
     }
 
 
+async def test_ee_pose_infers_the_camera_map_from_a_list():
+    deps = {**_ee_deps(), "top": FakeCamera()}
+    svc = _svc(_ee_config(cameras=["top"]), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: any("teleop_move" in c for c in deps["mo"].commands), "a teleop move")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert svc._cfg.cameras == {"observation.images.top": "top"}
+    assert svc._cfg.state_joint_indices == svc._parsed_cfg.state_joint_indices
+
+
 async def test_ee_pose_runs_and_streams_both_limbs():
     deps = _ee_deps()
     svc = _svc(_ee_config(), deps)
@@ -3072,3 +3137,155 @@ async def test_ee_pose_status_counts_clamps_made_in_limbs():
     status = await svc.do_command({"command": "status"})
     await svc.do_command({"command": "stop"})
     assert status["clamp_counts"]["translation"] >= 1, status["clamp_counts"]
+
+
+# ---------------------------------------------------------------------------
+# Wiring inferred from the policy's specs
+# ---------------------------------------------------------------------------
+
+
+def _joint_names(n):
+    return [f"joint_{i}" for i in range(n)]
+
+
+async def test_inferred_wiring_drives_the_arm():
+    policy = FakePolicyClient(
+        action_dim=5,
+        image_feature_keys=("observation.images.top_cam",),
+        state_names=_joint_names(5),
+    )
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(cameras=["top-cam"], state_joint_indices=[]),
+        deps=_deps(policy=policy, arm=arm, **{"top-cam": FakeCamera()}),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert svc._cfg.cameras == {"observation.images.top_cam": "top-cam"}
+    assert svc._cfg.state_joint_indices == [0, 1, 2, 3, 4]
+    await svc.do_command({"command": "stop"})
+
+
+async def test_explicit_config_is_never_overridden():
+    policy = FakePolicyClient(action_dim=5, state_names=_joint_names(5))
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(state_joint_indices=[4, 3, 2, 1, 0]),
+        deps=_deps(policy=policy, arm=arm),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert svc._cfg.cameras == {"observation.images.top": "cam"}
+    assert svc._cfg.state_joint_indices == [4, 3, 2, 1, 0]
+    await svc.do_command({"command": "stop"})
+
+
+async def test_restart_re_resolves_against_fresh_specs():
+    policy = FakePolicyClient(
+        action_dim=5,
+        image_feature_keys=("observation.images.top_cam",),
+        state_names=_joint_names(5),
+    )
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(cameras=["top-cam", "wrist-cam"], state_joint_indices=[]),
+        deps=_deps(
+            policy=policy, arm=arm, **{"top-cam": FakeCamera(), "wrist-cam": FakeCamera()}
+        ),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    policy.image_feature_keys = ["observation.images.wrist_cam"]  # another checkpoint
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(
+        lambda: svc._cfg.cameras == {"observation.images.wrist_cam": "wrist-cam"},
+        "re-resolve",
+    )
+    await svc.do_command({"command": "stop"})
+
+
+async def test_a_failed_re_resolve_leaves_no_stale_wiring_or_gripper_writer():
+    policy = FakePolicyClient(action_dim=6, state_names=[*(f"a.joint_{i}" for i in range(5)), "g.position"])
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(state_joint_indices=[], gripper=_DO_COMMAND_GRIPPER),
+        deps=_deps(policy=policy, arm=arm, g=FakeDoCommandGripper(position=95.0)),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert svc._cfg.state_joint_indices == [0, 1, 2, 3, 4]
+    policy.state_names = None  # another checkpoint, without meta/info.json
+    svc._gripper_writer = None
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_state(svc, "error")
+    assert svc._cfg is svc._parsed_cfg
+    assert svc._gripper_writer is None
+
+
+async def test_missing_state_names_refuse_to_start():
+    policy = FakePolicyClient(action_dim=5, state_names=None)
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(config=_config(state_joint_indices=[]), deps=_deps(policy=policy, arm=arm))
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "info.json" in status["last_error"]
+    assert len(arm.moves) == 0
+
+
+async def test_joint_limits_checked_against_resolved_indices():
+    policy = FakePolicyClient(action_dim=5, state_names=_joint_names(5))
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(
+            state_joint_indices=[],
+            safety={"max_start_delta_degs": 1000.0, "joint_limits_degs": [[-90, 90]] * 3},
+        ),
+        deps=_deps(policy=policy, arm=arm),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "joint_limits_degs" in status["last_error"]
+    assert len(arm.moves) == 0
+
+
+async def test_do_command_gripper_is_matched_by_name():
+    # 5 arm joints + a do_command gripper "g" -> action_dim 6; the arm is "a".
+    policy = FakePolicyClient(
+        action_dim=6, state_names=[f"a.joint_{i}" for i in range(5)] + ["g.position"]
+    )
+    arm = FakeArm(positions=[0.0] * 5)
+    svc = _svc(
+        config=_config(gripper=_DO_COMMAND_GRIPPER, state_joint_indices=[]),
+        deps=_deps(policy=policy, arm=arm, g=FakeDoCommandGripper(position=95.0)),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert svc._cfg.state_joint_indices == [0, 1, 2, 3, 4]
+    await svc.do_command({"command": "stop"})
+
+
+async def test_arm_joint_gripper_indices_are_inferred():
+    policy = FakePolicyClient(action_dim=7, state_names=_joint_names(7))
+    arm = FakeArm(positions=[0.0] * 7)
+    svc = _svc(
+        config=_config(gripper={"type": "arm_joint", "joint_index": 6}, state_joint_indices=[]),
+        deps=_deps(policy=policy, arm=arm),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert svc._cfg.state_joint_indices == [0, 1, 2, 3, 4, 5]
+    await svc.do_command({"command": "stop"})
+
+
+async def test_fps_mismatch_only_warns(caplog):
+    caplog.set_level(logging.WARNING)
+    policy = FakePolicyClient(action_dim=5, fps=30.0)
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=policy, arm=arm))  # _config() runs at 50 fps
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert "trained at 30" in caplog.text
+    assert svc._cfg.fps == 50.0
+    await svc.do_command({"command": "stop"})

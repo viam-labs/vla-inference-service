@@ -346,3 +346,19 @@ def test_num_steps_maps_to_evo1_num_inference_timesteps():
     cfg = SimpleNamespace(type="evo1", num_inference_timesteps=32)
     LeRobotBackend._apply_num_steps(cfg, 8)
     assert cfg.num_inference_timesteps == 8
+
+
+def test_build_specs_carries_dataset_info():
+    cfg = _fake_cfg(image_keys=["observation.images.top"])
+    specs = LeRobotBackend()._build_specs(
+        cfg, _FakePolicy(), True, _fake_preprocessor(), "cpu", frozenset(),
+        info={"fps": 10.0, "state_names": ["joint_0"]},
+    )
+    assert specs.fps == 10.0
+    assert specs.state_names == ["joint_0"]
+    assert specs.to_dict()["state_names"] == ["joint_0"]
+
+
+def test_build_specs_without_info_leaves_fields_none():
+    specs = _specs(_fake_cfg(image_keys=["observation.images.top"]))
+    assert specs.fps is None and specs.state_names is None
