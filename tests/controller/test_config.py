@@ -99,6 +99,11 @@ def test_do_command_gripper_adds_dependency():
     assert "g2" in cfg.dependencies()
 
 
+def test_percent_open_gripper_adds_dependency():
+    cfg = ControllerConfig.parse({**BASE, "gripper": {"type": "percent_open", "name": "g2"}})
+    assert "g2" in cfg.dependencies()
+
+
 def test_arm_joint_gripper_adds_no_dependency():
     cfg = ControllerConfig.parse({**BASE, "gripper": {"type": "arm_joint", "joint_index": 5}})
     assert set(cfg.dependencies()) == {"vla-policy", "my-arm", "cam-top"}
@@ -241,6 +246,7 @@ def test_rejects_unknown_gripper_type():
 GRIPPER_EXTRA = {
     "arm_joint": {"joint_index": 5},
     "gripper": {"name": "grip"},
+    "percent_open": {"name": "grip"},
     "do_command": {"name": "grip", "open_value": 95.0, "closed_value": 0.0},
     "none": {},
 }
@@ -301,6 +307,17 @@ def test_joint_limits_length_matches_without_degree_gripper():
         {
             **BASE,
             "gripper": {"type": "do_command", "name": "grip", "open_value": 95.0, "closed_value": 0.0},
+            "safety": {"joint_limits_degs": [[-90, 90]] * 5},  # no trailing pair
+        }
+    )
+    assert len(cfg.safety.joint_limits_degs) == 5
+
+
+def test_joint_limits_length_matches_with_a_percent_open_gripper():
+    cfg = ControllerConfig.parse(
+        {
+            **BASE,
+            "gripper": {"type": "percent_open", "name": "grip"},
             "safety": {"joint_limits_degs": [[-90, 90]] * 5},  # no trailing pair
         }
     )
@@ -992,8 +1009,15 @@ def test_rpc_timeout_s_defaults_to_max_of_2_and_10_periods_and_is_configurable()
     assert ControllerConfig.parse({**BASE, "rpc_timeout_s": 0.7}).rpc_timeout_s == 0.7
 
 
-def test_rpc_timeout_s_floor_is_5_under_delta_ee_or_a_do_command_gripper():
-    grip = {"type": "do_command", "name": "g", "open_value": 95, "closed_value": 0}
+@pytest.mark.parametrize(
+    "grip",
+    [
+        {"type": "do_command", "name": "g", "open_value": 95, "closed_value": 0},
+        {"type": "percent_open", "name": "g"},
+    ],
+    ids=["do_command", "percent_open"],
+)
+def test_rpc_timeout_s_floor_is_5_under_delta_ee_or_a_blocking_gripper(grip):
     assert ControllerConfig.parse(DELTA_EE_BASE).rpc_timeout_s == 5.0
     assert ControllerConfig.parse({**BASE, "gripper": grip}).rpc_timeout_s == 5.0
     assert ControllerConfig.parse({**BASE, "gripper": grip, "fps": 1.0}).rpc_timeout_s == 10.0
@@ -1039,6 +1063,28 @@ def test_ee_pose_parses_limbs_and_defaults():
     assert cfg.safety.max_start_delta_mm == 50.0
     assert cfg.safety.max_lead_mm == 100.0
     assert cfg.safety.max_tcp_delta_mm == 40.0
+
+
+def test_ee_pose_accepts_a_percent_open_limb_gripper():
+    raw = _ee()
+    raw["limbs"][0]["gripper"] = {"type": "percent_open", "name": "lg"}
+    cfg = ControllerConfig.parse(raw)
+    assert cfg.limbs[0].gripper == {"type": "percent_open", "name": "lg"}
+    assert cfg.limbs[1].gripper["type"] == "do_command"
+    assert {"lg", "rg"} <= set(cfg.dependencies())
+
+
+def test_ee_pose_percent_open_limb_gripper_requires_a_name():
+    raw = _ee()
+    raw["limbs"][0]["gripper"] = {"type": "percent_open"}
+    with pytest.raises(ConfigError, match=r"limbs\[0\]\.gripper\.name"):
+        ControllerConfig.parse(raw)
+
+
+def test_ee_pose_explicit_do_command_limb_gripper_still_parses():
+    raw = _ee()
+    raw["limbs"][0]["gripper"]["type"] = "do_command"
+    assert ControllerConfig.parse(raw).limbs[0].gripper["type"] == "do_command"
 
 
 def test_ee_pose_dependencies():
@@ -1105,10 +1151,11 @@ def test_limbs_motion_and_start_mm_rejected_outside_ee_pose():
         ControllerConfig.parse({**base, "safety": {"max_lead_mm": 10}})
 
 
-def test_ee_pose_rejects_non_do_command_limb_gripper():
+@pytest.mark.parametrize("kind", ["arm_joint", "none"])
+def test_ee_pose_rejects_a_limb_gripper_that_is_not_normalized(kind):
     raw = _ee()
-    raw["limbs"][0]["gripper"]["type"] = "arm_joint"
-    with pytest.raises(ConfigError, match="do_command"):
+    raw["limbs"][0]["gripper"]["type"] = kind
+    with pytest.raises(ConfigError, match="percent_open.*do_command"):
         ControllerConfig.parse(raw)
 
 

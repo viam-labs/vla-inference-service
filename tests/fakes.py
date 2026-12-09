@@ -294,6 +294,37 @@ class FakeDoCommandGripper:
         raise AssertionError(f"unexpected command {command!r}")
 
 
+class FakePercentOpenGripper:
+    """A gripper implementing the typed API's SetPercentOpen/GetPercentOpen.
+
+    `percent_open` is on Viam's scale (0.0 = fully closed, 1.0 = fully open),
+    the opposite of the controller's channel, and is untyped and echoed back
+    like `FakeDoCommandGripper.position`, so a bad payload reaches the caller
+    unchanged. `unimplemented=True` raises what viam-server sends for a
+    gripper module that predates the two RPCs. `calls` records each call in
+    order as `("get",)` or `("set", value)`.
+    """
+
+    def __init__(self, percent_open=1.0, unimplemented=False):
+        self.percent_open = percent_open
+        self.unimplemented = unimplemented
+        self.calls = []
+
+    def _check(self, method):
+        if self.unimplemented:
+            raise GRPCError(Status.UNIMPLEMENTED, f"{method} unimplemented")
+
+    async def get_percent_open(self, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("get",))
+        self._check("GetPercentOpen")
+        return self.percent_open
+
+    async def set_percent_open(self, percent_open, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("set", percent_open))
+        self._check("SetPercentOpen")
+        self.percent_open = percent_open
+
+
 class FakeMotion:
     """The builtin motion service as ee-pose uses it: GetPose and the teleop_* DoCommands.
 

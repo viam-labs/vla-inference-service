@@ -32,6 +32,7 @@ from tests.fakes import (
     FakeArm,
     FakeCamera,
     FakeDoCommandGripper,
+    FakePercentOpenGripper,
     PoselessArm,
     RefusingArm,
     StalledArm,
@@ -155,6 +156,8 @@ _DO_COMMAND_GRIPPER = {
     "open_value": 95.0,
     "closed_value": 0.0,
 }
+
+_PERCENT_OPEN_GRIPPER = {"type": "percent_open", "name": "g"}
 
 
 def _config(**overrides):
@@ -820,8 +823,13 @@ async def test_do_command_gripper_write_order_is_after_arm_move_not_before():
             lambda: FakeDoCommandGripper(read_key="some_other_key"),
             "some_other_key",
         ),
+        (
+            _PERCENT_OPEN_GRIPPER,
+            lambda: FakePercentOpenGripper(unimplemented=True),
+            "does not implement GetPercentOpen",
+        ),
     ],
-    ids=["do_command-read-key-mismatch"],
+    ids=["do_command-read-key-mismatch", "percent_open-unimplemented"],
 )
 async def test_a_failing_gripper_read_is_caught_before_any_arm_motion(
     gripper_block, gripper_factory, expected
@@ -2982,6 +2990,64 @@ async def test_a_slow_gripper_write_does_not_stall_the_arm():
     assert g.max_in_flight == 1  # one write at a time; newer values waited, latest wins
 
 
+async def test_a_percent_open_gripper_is_written_inverted_after_the_arm_move():
+    """The policy's 0.2 (mostly open, this module's convention) is Viam's 0.8 open."""
+    arm = FakeArm(positions=[0.0] * 5)
+    g = FakePercentOpenGripper(percent_open=1.0)
+    svc = _svc(
+        config=_config(gripper=_PERCENT_OPEN_GRIPPER),
+        deps=_deps(policy=FakePolicyClient(action_dim=6, action_value=0.2), arm=arm, g=g),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await asyncio.sleep(0.15)
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["last_error"] == ""
+    assert len(arm.moves) >= 1
+    # Preflight: read, then write back what was read (1.0 open -> 0.0 -> 1.0 open).
+    assert g.calls[:2] == [("get",), ("set", pytest.approx(1.0))]
+    sets = [c[1] for c in g.calls if c[0] == "set"]
+    assert sets[-1] == pytest.approx(0.8), sets
+
+
+class _SlowSetPercentOpenGripper(FakePercentOpenGripper):
+    """A set_percent_open that blocks until the jaws settle, past the preflight write."""
+
+    def __init__(self, delay_s, **kw):
+        super().__init__(**kw)
+        self.delay_s = delay_s
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def set_percent_open(self, percent_open, **kw):
+        if any(c[0] == "set" for c in self.calls):
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                await asyncio.sleep(self.delay_s)
+            finally:
+                self.in_flight -= 1
+        return await super().set_percent_open(percent_open, **kw)
+
+
+async def test_a_slow_set_percent_open_does_not_stall_the_arm():
+    arm = FakeArm(positions=[0.0] * 5)
+    g = _SlowSetPercentOpenGripper(1.0)
+    svc = _svc(
+        config=_config(gripper=_PERCENT_OPEN_GRIPPER, rpc_timeout_s=5.0),
+        deps=_deps(policy=FakePolicyClient(action_dim=6, action_value=0.5), arm=arm, g=g),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: g.in_flight == 1, "a slow write in flight")
+    moves_at = len(arm.moves)
+    await asyncio.sleep(0.4)  # the write is still running
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running" and status["last_error"] == ""
+    assert len(arm.moves) - moves_at >= 3  # ticks kept moving the arm behind the write
+    assert g.max_in_flight == 1  # one call at a time; newer values waited, latest wins
+
+
 # ---------------------------------------------------------------------------
 # action_space="ee-pose"
 # ---------------------------------------------------------------------------
@@ -3066,6 +3132,26 @@ async def test_ee_pose_runs_and_streams_both_limbs():
     await svc.do_command({"command": "stop"})
     assert sum("teleop_stop" in c for c in motion.commands) >= 2  # start's clear + stop
     assert deps["la"].stopped and deps["ra"].stopped
+
+
+async def test_ee_pose_runs_a_percent_open_limb_gripper_alongside_a_do_command_one():
+    limbs = [
+        {"name": "left", "arm": "la", "frame": "lg", "gripper": {"type": "percent_open", "name": "lgrip"}},
+        {"name": "right", "arm": "ra", "frame": "rg",
+         "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+    ]
+    deps = {**_ee_deps(), "lgrip": FakePercentOpenGripper(percent_open=1.0)}
+    svc = _svc(_ee_config(limbs=limbs), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    motion = deps["mo"]
+    await _wait_until(lambda: sum("teleop_move" in c for c in motion.commands) >= 6, "teleop moves")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    # The policy holds both grips at 0.0 (open): Viam's 1.0, the driver's 100.
+    assert deps["lgrip"].percent_open == pytest.approx(1.0)
+    assert ("set", pytest.approx(1.0)) in deps["lgrip"].calls[1:]
+    assert deps["rgrip"].position == pytest.approx(100.0)
 
 
 async def test_ee_pose_refuses_wrong_policy_width():
