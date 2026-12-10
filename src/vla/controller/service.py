@@ -721,7 +721,9 @@ class VLAController(Generic, EasyResource):
         resting outside its configured endpoints reads as an endpoint rather
         than its true position (an so-101 resting at 98% with open_value=95
         reads 0.0, and writing that back commands 95, a real ~3% aperture
-        move). `arm_joint`/`none` have no separate component to probe.
+        move). For `PercentOpenGripper` it is where a gripper module that
+        does not implement GetPercentOpen is refused, before any motion.
+        `arm_joint`/`none` have no separate component to probe.
         """
         if not gripper.has_normalized_tail:
             return

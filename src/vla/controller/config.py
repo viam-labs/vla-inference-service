@@ -41,7 +41,8 @@ with a zero-phase quadratic fit over that many rows, removing tick-to-tick
 jitter in the policy's output without lag. The crossfade (`blend_s`), the
 trigger's lead (`margin_s`) are fixed by parse(), not configured;
 `inference_timeout_s` (default 30) and `rpc_timeout_s` (default `max(2, 10/fps)`,
-or `max(5, 10/fps)` under `"delta-ee"`, `"ee-pose"` or with a `do_command` gripper)
+or `max(5, 10/fps)` under `"delta-ee"`, `"ee-pose"` or with a `percent_open` or
+`do_command` gripper)
 are the timing knobs an operator sets. See `reference_buffer.py` and `inference_loop.py`.
 The keys they replace (`mode`, `merge`, `blend_ticks`, `queue_threshold`,
 `actions_per_chunk`) are refused with their replacement; see `REMOVED_KEYS`.
@@ -545,12 +546,16 @@ def _parse_segment_units(
 @dataclass(frozen=True)
 class LimbConfig:
     """One limb under action_space="ee-pose": the arm that moves it, the frame whose world pose
-    the policy reads and commands (teleop streams this component), and its do_command gripper."""
+    the policy reads and commands (teleop streams this component), and its gripper block
+    (`percent_open` or `do_command`, as gripper.py builds them)."""
 
     name: str
     arm: str
     frame: str
     gripper: dict[str, Any]
+
+
+_LIMB_GRIPPER_TYPES = ("percent_open", "do_command")
 
 
 def _parse_limbs(raw: Any) -> tuple[LimbConfig, ...]:
@@ -568,29 +573,34 @@ def _parse_limbs(raw: Any) -> tuple[LimbConfig, ...]:
         grip = entry.get("gripper")
         if not isinstance(grip, dict):
             raise ConfigError(
-                f"limbs[{i}].gripper is required: a do_command gripper "
-                '({"name", "open_value", "closed_value"}); every limb carries a grip channel'
+                f'limbs[{i}].gripper is required: {{"type": "percent_open", "name"}} or a '
+                '(deprecated) do_command gripper {"name", "open_value", "closed_value"}; '
+                "every limb carries a grip channel"
             )
-        if grip.get("type", "do_command") != "do_command":
+        # An omitted type means do_command, so limb configs that name only the
+        # do_command endpoints keep parsing.
+        kind = grip.get("type", "do_command")
+        if kind not in _LIMB_GRIPPER_TYPES:
             raise ConfigError(
-                f'limbs[{i}].gripper.type must be "do_command" '
-                f"(every limb grip is a do_command gripper), got {grip.get('type')!r}"
+                f"limbs[{i}].gripper.type must be one of {list(_LIMB_GRIPPER_TYPES)} "
+                f"(every limb grip is a normalized gripper channel), got {kind!r}"
             )
-        for key in ("name", "open_value", "closed_value"):
+        required = ("name",) if kind == "percent_open" else ("name", "open_value", "closed_value")
+        for key in required:
             if key not in grip:
                 raise ConfigError(f"limbs[{i}].gripper.{key} is required")
+        gripper = {**grip, "type": kind, "name": as_str(grip["name"], f"limbs[{i}].gripper.name")}
+        if kind == "do_command":
+            gripper["open_value"] = as_float(grip["open_value"], f"limbs[{i}].gripper.open_value")
+            gripper["closed_value"] = as_float(
+                grip["closed_value"], f"limbs[{i}].gripper.closed_value"
+            )
         limbs.append(
             LimbConfig(
                 name=as_str(entry["name"], f"limbs[{i}].name"),
                 arm=as_str(entry["arm"], f"limbs[{i}].arm"),
                 frame=as_str(entry["frame"], f"limbs[{i}].frame"),
-                gripper={
-                    **grip,
-                    "type": "do_command",
-                    "name": as_str(grip["name"], f"limbs[{i}].gripper.name"),
-                    "open_value": as_float(grip["open_value"], f"limbs[{i}].gripper.open_value"),
-                    "closed_value": as_float(grip["closed_value"], f"limbs[{i}].gripper.closed_value"),
-                },
+                gripper=gripper,
             )
         )
     for key in ("name", "frame"):
@@ -625,8 +635,8 @@ class ControllerConfig:
     inference_timeout_s: float = 30.0
     # Bound on one per-tick arm or gripper RPC. A read that exceeds it skips the
     # tick (counted toward starvation_grace_ticks); a move or write is fatal.
-    # parse() defaults it to max(2, 10/fps), or max(5, 10/fps) under delta-ee
-    # or with a do_command gripper.
+    # parse() defaults it to max(2, 10/fps), or max(5, 10/fps) under delta-ee,
+    # ee-pose or with a percent_open or do_command gripper.
     rpc_timeout_s: float = 2.0
     starvation_grace_ticks: int = 3
     policy_ready_timeout_s: int = 600
@@ -803,10 +813,10 @@ class ControllerConfig:
             return value
 
         inference_timeout_s = positive("inference_timeout_s", 30.0)
-        # move_to_position runs the arm's motion planner and a do_command
-        # gripper's "set" may block until the jaws stop; both are slow on a
-        # healthy machine, so their floor is higher.
-        slow_rpcs = delta_ee or ee_pose or gripper_type == "do_command"
+        # move_to_position runs the arm's motion planner, and set_percent_open
+        # or a do_command gripper's "set" may block until the jaws stop; all
+        # are slow on a healthy machine, so their floor is higher.
+        slow_rpcs = delta_ee or ee_pose or gripper_type in ("percent_open", "do_command")
         rpc_timeout_s = positive("rpc_timeout_s", max(5.0 if slow_rpcs else 2.0, 10.0 / fps))
 
         return ControllerConfig(

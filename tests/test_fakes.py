@@ -1,11 +1,13 @@
+import inspect
 from datetime import timedelta
 
 import pytest
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError
 from viam.components.arm import Arm
+from viam.components.gripper import Gripper
 
-from tests.fakes import FakeArm, UnstreamableArm
+from tests.fakes import FakeArm, FakePercentOpenGripper, UnstreamableArm
 
 
 def _point(seconds, positions):
@@ -71,3 +73,10 @@ async def test_point_time_must_strictly_increase_across_batches():
     await gen.__anext__()
     with pytest.raises(AssertionError, match=r"point 1"):
         await gen.__anext__()
+
+
+@pytest.mark.parametrize("method", ["get_percent_open", "set_percent_open"])
+def test_fake_percent_open_gripper_matches_the_sdk_signature(method):
+    sdk = list(inspect.signature(getattr(Gripper, method)).parameters)
+    fake = list(inspect.signature(getattr(FakePercentOpenGripper, method)).parameters)
+    assert fake == sdk
