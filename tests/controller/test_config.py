@@ -1082,6 +1082,18 @@ def test_ee_pose_rejects_bad_limb(limb_patch, match):
         ControllerConfig.parse(raw)
 
 
+def test_ee_pose_reference_frame_defaults_to_world_and_is_kept():
+    raw = _ee()
+    assert [l.reference_frame for l in ControllerConfig.parse(raw).limbs] == ["world", "world"]
+    raw["limbs"][0]["reference_frame"] = "left-arm_origin"
+    cfg = ControllerConfig.parse(raw)
+    assert [l.reference_frame for l in cfg.limbs] == ["left-arm_origin", "world"]
+    for bad in (5, ""):
+        raw["limbs"][0]["reference_frame"] = bad
+        with pytest.raises(ConfigError, match=r"limbs\[0\]\.reference_frame"):
+            ControllerConfig.parse(raw)
+
+
 def test_ee_pose_rejects_duplicate_names_and_frames():
     raw = _ee()
     raw["limbs"][1]["name"] = "left"
@@ -1110,6 +1122,124 @@ def test_ee_pose_rejects_non_do_command_limb_gripper():
     raw["limbs"][0]["gripper"]["type"] = "arm_joint"
     with pytest.raises(ConfigError, match="do_command"):
         ControllerConfig.parse(raw)
+
+
+# --- action_space="joints" with limbs ---------------------------------------
+
+def _jl(**overrides):
+    raw = {
+        "policy_service": "p",
+        "cameras": {"top": "cam"},
+        "limbs": [
+            {"name": "left", "arm": "la",
+             "gripper": {"name": "lg", "open_value": 100.0, "closed_value": 0.0}},
+            {"name": "right", "arm": "ra",
+             "gripper": {"name": "rg", "open_value": 100.0, "closed_value": 0.0}},
+        ],
+    }
+    raw.update(overrides)
+    return raw
+
+
+def test_joints_limbs_parse():
+    cfg = ControllerConfig.parse(_jl())
+    assert cfg.action_space == "joints"
+    assert [l.name for l in cfg.limbs] == ["left", "right"]
+    assert cfg.arm == "" and cfg.motion == ""
+    assert all(l.frame == "" for l in cfg.limbs)
+
+
+def test_joints_limbs_smooth_rows_defaults_off_and_refuses_nonzero():
+    assert ControllerConfig.parse(_jl()).smooth_rows == 0
+    assert ControllerConfig.parse(_jl(smooth_rows=0)).smooth_rows == 0
+    with pytest.raises(ConfigError, match="smooth_rows.*limbs"):
+        ControllerConfig.parse(_jl(smooth_rows=7))
+
+
+def test_joints_limbs_accept_stream():
+    cfg = ControllerConfig.parse(_jl(arm_write="stream"))
+    assert cfg.arm_write == "stream" and cfg.stream_interp == "cubic"
+
+
+def test_limbs_refuse_shared_gripper_or_gripper_named_like_an_arm():
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["gripper"]["name"]}
+    with pytest.raises(ConfigError, match="gripper.name must be unique"):
+        ControllerConfig.parse(raw)
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["arm"]}
+    with pytest.raises(ConfigError, match="gripper.name"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_dependencies_and_rpc_timeout():
+    cfg = ControllerConfig.parse(_jl())
+    assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}
+    assert cfg.rpc_timeout_s == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"arm": "a"}, "arm"),
+        ({"gripper": {"type": "do_command", "name": "g", "open_value": 1, "closed_value": 0}}, "gripper"),
+        ({"state_joint_indices": [0]}, "state_joint_indices"),
+        ({"state_units": "radians"}, "state_units"),
+        ({"action_units": "radians"}, "action_units"),
+        ({"safety": {"joint_limits_degs": [[-1, 1]]}}, "joint_limits_degs"),
+        ({"motion": "builtin"}, "motion"),
+    ],
+)
+def test_joints_limbs_rejects(overrides, match):
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(_jl(**overrides))
+
+
+@pytest.mark.parametrize(
+    "limb_patch, match",
+    [
+        ({"frame": "f"}, "frame"),
+        ({"reference_frame": "world"}, "reference_frame"),
+        ({"gripper": None}, "gripper"),
+    ],
+)
+def test_joints_limbs_rejects_bad_limb(limb_patch, match):
+    raw = _jl()
+    limb = {**raw["limbs"][0], **limb_patch}
+    raw["limbs"][0] = {k: v for k, v in limb.items() if v is not None}
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_rejects_duplicate_arms():
+    raw = _jl()
+    raw["limbs"][1]["arm"] = "la"
+    with pytest.raises(ConfigError, match="unique"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_dependencies_have_no_empty_name_or_motion():
+    deps = ControllerConfig.parse(_jl()).dependencies()
+    assert "" not in deps and "builtin" not in deps
+
+
+def test_delta_ee_rejects_limbs():
+    with pytest.raises(ConfigError, match='"ee-pose" or "joints"'):
+        ControllerConfig.parse(
+            {**_jl(), "action_space": "delta-ee"}
+        )
+
+
+def test_ee_pose_limb_without_frame_refused():
+    raw = _ee()
+    del raw["limbs"][0]["frame"]
+    with pytest.raises(ConfigError, match="frame is required"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_without_limbs_still_requires_arm():
+    with pytest.raises(ConfigError, match="arm is required"):
+        ControllerConfig.parse({"policy_service": "p", "cameras": {"top": "cam"}})
 
 
 def test_cameras_as_a_list_parses_and_declares_dependencies():

@@ -377,7 +377,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `jpeg_quality` | integer, 0–100 | `90` | |
 | `image_fit` | `pad` \| `stretch_bicubic` | `"pad"`, or `"stretch_bicubic"` under `delta-ee` | How a camera frame is resized onto the wire `(h, w)` — `specs.preprocess_image_size` when the policy reports one, else the checkpoint's declared shape — whenever the frame's shape differs from it. See below. |
 | `arm_move_extra` | object | `{"wait": false, "waitAtEnd": false, "interpolate": false}` | The `extra` struct sent with every `move_to_joint_positions`. Replaces the default wholesale; `{}` sends nothing. See [Arm writes do not wait for settle](#arm-writes-do-not-wait-for-settle). |
-| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
+| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only, one arm or `limbs`. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_hz` | number | `100.0` | `arm_write: "stream"` only. Must be ≥ `fps` — interpolation needs at least one point per tick. Rounded to a whole number of points per tick, so the actual rate is that count × `fps`, not `stream_hz` itself — `100` at `fps: 30` runs at 90 Hz. |
 | `stream_lead_s` | number, 0–1 | `0` | `arm_write: "stream"` only. How far ahead of its stamp each streamed point is sampled, to cover the servo's response time. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_interp` | `linear` \| `cubic` | `"cubic"` | `arm_write: "stream"` only. How each tick is densified: `"cubic"` keeps velocity continuous across knots; `"linear"` steps velocity at each one. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
@@ -394,7 +394,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | `ee-pose` only. One object per limb: `name`, `arm`, `frame` (the component whose world pose is read and commanded), and a `do_command` `gripper` block. See [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -452,6 +452,48 @@ by planning there, and check `measured_fps` against `fps` before trusting the re
 Because the action is relative, the next tick simply recomposes from the measured pose,
 so a refusal is logged and the tick skipped. Consecutive refusals are bounded by
 `starvation_grace_ticks`, so a genuinely stuck arm still halts.
+
+#### Several arms under `joints`
+
+For a checkpoint trained on several arms at once (the converter's multi-arm `joints` layout, for instance an
+ALOHA bimanual ACT), give `limbs` instead of `arm` and `gripper`:
+
+```json
+{
+  "action_space": "joints",
+  "policy_service": "vla-policy",
+  "cameras": { "observation.images.top": "cam-top" },
+  "limbs": [
+    { "name": "left",  "arm": "left-arm",  "gripper": { "name": "left-gripper",  "open_value": 100.0, "closed_value": 0.0 } },
+    { "name": "right", "arm": "right-arm", "gripper": { "name": "right-gripper", "open_value": 100.0, "closed_value": 0.0 } }
+  ],
+  "fps": 50.0
+}
+```
+
+State and action rows are the limbs in config order, each limb its arm's joints (degrees, Viam order) followed by
+its grip (normalized closure, `0` = open): `[left joints..., left grip, right joints..., right grip]`. Two six-joint
+arms give 14 columns. The joint count per arm is read from the arm at start. Every arm is checked and clamped
+against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
+arms and grippers are written each tick.
+
+`arm_write: "stream"` streams joints as it does for one arm (grips are written when the tick is commanded, as
+under `ee-pose`, not held until the arm reaches that row): each arm gets its own trajectory stream over
+`move_through_joint_positions_streamed`, every stream is half-closed before the arms are stopped, and
+`status.stream_points_sent` counts across all of them. Use it when a driver's `move_to_joint_positions` waits for
+the arm to settle, as Viam drivers do, so writes would otherwise eat the tick.
+
+Start is refused before any motion when:
+
+- an arm or gripper cannot be read;
+- the policy's `state_dim` or `action_dim` is not the width the arms give;
+- the checkpoint's `state_names` (from `meta/info.json`, as `component.joint_n` / `component.position`) do not
+  name the same components, in the same order, as the limbs. A checkpoint without `state_names` skips this check
+  (with a warning), so swapped limbs of equal width would drive the wrong arms. Order `limbs` as the arms were passed to training
+  (`--arms`), each gripper with its arm.
+
+`smooth_rows` defaults to 0 here and a non-zero value is refused: smoothing would overshoot the interleaved grip
+columns. A failure while running, a hung read included, stops every arm (there is no `starvation_grace_ticks` tolerance for reads). `state_joint_indices` and the single-arm `gripper` block do not apply.
 
 ### `image_fit`
 
@@ -967,7 +1009,7 @@ asked for.
 ### `action_space: "ee-pose"`
 
 `"ee-pose"` runs a checkpoint that observes and emits **absolute end-effector poses** for
-one or more limbs, in the world frame. State and action rows have the same layout, with `L`
+one or more limbs, each in its `reference_frame` (default `world`). State and action rows have the same layout, with `L`
 limbs in config order:
 
 | | dims | layout |
@@ -977,9 +1019,13 @@ limbs in config order:
 
 So the policy's state and action are both `10 * L` dimensions; a policy that declares anything
 else is refused before any motion. Poses are read with the motion service's
-`get_pose(frame, "world")`; poses are streamed with its `teleop_start` / `teleop_move` /
+`get_pose(frame, reference_frame)`; poses are streamed with its `teleop_start` / `teleop_move` /
 `teleop_stop` DoCommands (RDK 1.17+), so one pipeline plans all limbs jointly. Each limb's
 gripper is a `do_command` gripper, written alongside the pose.
+
+A lerobot-training `ee` checkpoint is in each arm's base frame, so set
+`reference_frame: "<arm>_origin"` on each limb (for example `"left-arm_origin"`); the limb's `frame`
+must sit at zero offset from the arm's end, so its pose there equals the arm's `EndPosition`.
 
 ```json
 {
