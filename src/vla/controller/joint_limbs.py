@@ -1,0 +1,125 @@
+"""action_space="joints" with several arms: one limb per arm, each with a do_command gripper.
+
+Row layout, state and action alike, limbs in config order:
+
+    [limb 0: its arm's joints (Viam order), its grip] ... [limb L-1: same]
+
+the converter's multi-arm joints layout. Joints are degrees; each grip is normalized closure, 0 = open.
+
+Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
+slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
+sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
+service's stop path stops every arm.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+from viam.proto.component.arm import JointPositions
+
+from .config import LimbConfig
+from .gripper import GripperAdapter, GripperWriter
+from .safety import SafetyError, SafetyLayer
+
+
+async def _bounded(aw: Any, timeout_s: float, what: str) -> Any:
+    try:
+        return await asyncio.wait_for(aw, timeout_s)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"{what} did not return within {timeout_s}s") from None
+
+
+class JointLimbs:
+    def __init__(
+        self,
+        limbs: Sequence[LimbConfig],
+        *,
+        arms: Mapping[str, Any],
+        grippers: Sequence[GripperAdapter],
+        safety: SafetyLayer,
+        rpc_timeout_s: float,
+        arm_move_extra: Mapping[str, Any],
+    ) -> None:
+        if len(grippers) != len(limbs):
+            raise ValueError("one gripper adapter per limb")
+        self._limbs = list(limbs)
+        self._arms = dict(arms)
+        self._grippers = list(grippers)
+        self._writers = [GripperWriter(g, rpc_timeout_s) for g in grippers]
+        self._safety = safety
+        self._rpc_s = rpc_timeout_s
+        self._extra = dict(arm_move_extra)
+        self._joints: list[int] | None = None  # joints per arm, from the first read
+        self._sent: np.ndarray | None = None
+
+    @property
+    def last_sent(self) -> np.ndarray | None:
+        return self._sent
+
+    @property
+    def width(self) -> int:
+        if self._joints is None:
+            raise RuntimeError("read_state() first: the width comes from the arms")
+        return sum(n + 1 for n in self._joints)
+
+    @property
+    def components(self) -> list[str]:
+        """The component behind each column: checked against the checkpoint's meta/info.json names."""
+        return [c for l, n in zip(self._limbs, self.joint_counts) for c in [l.arm] * n + [l.gripper["name"]]]
+
+    @property
+    def joint_counts(self) -> list[int]:
+        if self._joints is None:
+            raise RuntimeError("read_state() first")
+        return self._joints
+
+    async def _read(self) -> list[np.ndarray]:
+        joints = asyncio.gather(*(
+            _bounded(self._arms[l.arm].get_joint_positions(), self._rpc_s, f"{l.arm}.get_joint_positions")
+            for l in self._limbs))
+        grips = asyncio.gather(*(_bounded(g.read(), self._rpc_s, "gripper read") for g in self._grippers))
+        joints, grips = await asyncio.gather(joints, grips)
+        self._joints = [len(j.values) for j in joints]
+        return [np.array([*j.values, g], dtype=np.float64) for j, g in zip(joints, grips)]
+
+    async def read_state(self) -> np.ndarray:
+        return np.concatenate(await self._read())
+
+    async def command(self, action: np.ndarray, *, first: bool) -> bool:
+        """Check, clamp and write one row. Returns whether any value was clamped."""
+        current = await self._read()
+        row = np.asarray(action, dtype=np.float64)
+        if row.shape != (self.width,):
+            raise SafetyError(f"a joints action for these limbs must have {self.width} dimensions, got {row.shape}")
+        counts = self._safety.clamp_counts
+        before = sum(counts.values())
+        safe, start = [], 0
+        for cur in current:
+            seg = row[start:start + len(cur)]
+            start += len(cur)
+            if first:
+                self._safety.check_start(seg, cur)
+            safe.append(self._safety.apply(seg, cur))
+        clamped = sum(counts.values()) != before
+        self._sent = np.concatenate(safe)
+        await asyncio.gather(*(
+            _bounded(self._arms[l.arm].move_to_joint_positions(JointPositions(values=[float(v) for v in s[:-1]]),
+                                                              extra=dict(self._extra)),
+                     self._rpc_s, f"{l.arm}.move_to_joint_positions")
+            for l, s in zip(self._limbs, safe)))
+        for writer, s in zip(self._writers, safe):
+            await writer.submit(float(s[-1]))
+        return clamped
+
+    async def stop(self) -> None:
+        """Best effort: drop pending grip writes, stop every arm."""
+        for writer in self._writers:
+            writer.drop()
+        for arm in self._arms.values():
+            try:
+                await _bounded(arm.stop(), self._rpc_s, "arm.stop")
+            except Exception:  # noqa: BLE001 - stopping must not raise
+                pass
