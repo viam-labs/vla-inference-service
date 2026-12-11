@@ -33,8 +33,9 @@ force. Rejection is symmetric: the Cartesian `safety` keys are refused under
 `action_space: "ee-pose"` likewise rejects top-level `arm`, `state_joint_indices`,
 `state_units`/`action_units`, a non-`none` `gripper`, `arm_write: "stream"` and the
 joints-only `safety` keys: the `limbs` carry the arms and grippers, and the row
-layout is fixed (mm, rotation rows, normalized grips). Conversely `limbs`,
-`motion`, `safety.max_start_delta_mm` and `safety.max_lead_mm` are rejected outside `"ee-pose"`.
+layout is fixed (mm, rotation rows, normalized grips). Conversely `motion`,
+`safety.max_start_delta_mm` and `safety.max_lead_mm` are rejected outside `"ee-pose"`, and `limbs`
+outside `"ee-pose"` and `"joints"`.
 
 `action_space: "joints"` with `limbs` (name, arm, a required do_command gripper; no `frame` or
 `reference_frame`) drives several arms in joint space. It rejects top-level `arm`,
@@ -46,7 +47,7 @@ with a zero-phase quadratic fit over that many rows, removing tick-to-tick
 jitter in the policy's output without lag. The crossfade (`blend_s`), the
 trigger's lead (`margin_s`) are fixed by parse(), not configured;
 `inference_timeout_s` (default 30) and `rpc_timeout_s` (default `max(2, 10/fps)`,
-or `max(5, 10/fps)` under `"delta-ee"`, `"ee-pose"` or with a `do_command` gripper)
+or `max(5, 10/fps)` under `"delta-ee"`, `"ee-pose"`, with joints limbs or with a `do_command` gripper)
 are the timing knobs an operator sets. See `reference_buffer.py` and `inference_loop.py`.
 The keys they replace (`mode`, `merge`, `blend_ticks`, `queue_threshold`,
 `actions_per_chunk`) are refused with their replacement; see `REMOVED_KEYS`.
@@ -549,8 +550,9 @@ def _parse_segment_units(
 
 @dataclass(frozen=True)
 class LimbConfig:
-    """One limb under action_space="ee-pose": the arm that moves it, the frame whose world pose
-    the policy reads and commands (teleop streams this component), and its do_command gripper."""
+    """One limb under action_space="ee-pose" or "joints": the arm that moves it, its do_command
+    gripper and, under ee-pose only, the frame whose world pose the policy reads and commands
+    (teleop streams this component). `frame` is "" under joints."""
 
     name: str
     arm: str
@@ -670,7 +672,8 @@ class ControllerConfig:
     duration_warn_s: float = DEFAULT_DURATION_WARN_S
     stale_frame_warn_s: float = STALE_FRAME_WARN_S
     safety: SafetyConfig = field(default_factory=SafetyConfig)
-    # ee-pose or joints-with-limbs (empty/"" otherwise): the limbs and the motion service that streams them.
+    # ee-pose or joints-with-limbs (empty otherwise): the limbs. `motion` (the service that
+    # streams them) is ee-pose only ("" otherwise).
     limbs: tuple[LimbConfig, ...] = ()
     motion: str = ""
 
@@ -714,9 +717,13 @@ class ControllerConfig:
             limbs = _parse_limbs(raw["limbs"], action_space=JOINTS)
             motion = ""
         else:
-            for key in ("limbs", "motion"):
-                if raw.get(key) is not None:
-                    raise ConfigError(f'{key} only applies to action_space="{EE_POSE}". Remove it.')
+            if raw.get("limbs") is not None:
+                raise ConfigError(
+                    f'limbs only applies to action_space="{EE_POSE}" or "{JOINTS}", '
+                    f'not "{action_space}". Remove it.'
+                )
+            if raw.get("motion") is not None:
+                raise ConfigError(f'motion only applies to action_space="{EE_POSE}". Remove it.')
             limbs, motion = (), ""
             arm = raw.get("arm")
             if not arm:

@@ -1184,6 +1184,25 @@ def test_joints_limbs_rejects_duplicate_arms():
         ControllerConfig.parse(raw)
 
 
+def test_joints_limbs_dependencies_have_no_empty_name_or_motion():
+    deps = ControllerConfig.parse(_jl()).dependencies()
+    assert "" not in deps and "builtin" not in deps
+
+
+def test_delta_ee_rejects_limbs():
+    with pytest.raises(ConfigError, match='"ee-pose" or "joints"'):
+        ControllerConfig.parse(
+            {**_jl(), "action_space": "delta-ee"}
+        )
+
+
+def test_ee_pose_limb_without_frame_refused():
+    raw = _ee()
+    del raw["limbs"][0]["frame"]
+    with pytest.raises(ConfigError, match="frame is required"):
+        ControllerConfig.parse(raw)
+
+
 def test_joints_without_limbs_still_requires_arm():
     with pytest.raises(ConfigError, match="arm is required"):
         ControllerConfig.parse({"policy_service": "p", "cameras": {"top": "cam"}})
