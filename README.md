@@ -480,7 +480,8 @@ arms and grippers are written each tick.
 Each limb may carry its own `joint_limits_degs`: one `[min, max]` pair (degrees) per joint of that arm, grip excluded
 (for example `"joint_limits_degs": [[-170, 170], [-120, 120], ...]` on a limb). Every tick that arm's joints are
 clamped into them, counted under `clamp_counts.limit`. Start is refused before any motion if a limb's list is not as
-long as its arm's joint count. The top-level `safety.joint_limits_degs` is refused with `limbs` (it is indexed by one
+long as its arm's joint count, or if the arm starts outside its limits (the clamp would otherwise jump it back in
+one tick, past `max_joint_delta_degs`). The top-level `safety.joint_limits_degs` is refused with `limbs` (it is indexed by one
 arm's vector), and `limbs[].joint_limits_degs` is refused under `ee-pose`.
 
 `arm_write: "stream"` streams joints as it does for one arm (grips are written when the tick is commanded, as
