@@ -1156,6 +1156,11 @@ def test_joints_limbs_smooth_rows_defaults_off_and_refuses_nonzero():
         ControllerConfig.parse(_jl(smooth_rows=7))
 
 
+def test_joints_limbs_accept_stream():
+    cfg = ControllerConfig.parse(_jl(arm_write="stream"))
+    assert cfg.arm_write == "stream" and cfg.stream_interp == "cubic"
+
+
 def test_joints_limbs_dependencies_and_rpc_timeout():
     cfg = ControllerConfig.parse(_jl())
     assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}
@@ -1170,7 +1175,6 @@ def test_joints_limbs_dependencies_and_rpc_timeout():
         ({"state_joint_indices": [0]}, "state_joint_indices"),
         ({"state_units": "radians"}, "state_units"),
         ({"action_units": "radians"}, "action_units"),
-        ({"arm_write": "stream"}, "arm_write"),
         ({"safety": {"joint_limits_degs": [[-1, 1]]}}, "joint_limits_degs"),
         ({"motion": "builtin"}, "motion"),
     ],

@@ -436,7 +436,8 @@ class VLAController(Generic, EasyResource):
             "stream_interp": self._cfg.stream_interp if self._cfg else "",
             # Live while the stream is open; the final total after it closes.
             "stream_points_sent": (
-                self._stream.points_sent if self._stream is not None else self._stream_points_sent
+                self._limbs.points_sent if isinstance(self._limbs, JointLimbs)
+                else self._stream.points_sent if self._stream is not None else self._stream_points_sent
             ),
             "last_error": self._last_error or "",
         }
@@ -886,6 +887,10 @@ class VLAController(Generic, EasyResource):
                     safety=self._safety,
                     rpc_timeout_s=cfg.rpc_timeout_s,
                     arm_move_extra=cfg.arm_move_extra,
+                    stream=(
+                        {"fps": cfg.fps, "stream_hz": cfg.stream_hz, "interp": cfg.stream_interp}
+                        if cfg.arm_write == "stream" else None
+                    ),
                 )
                 try:
                     await limbs.read_state()  # refuse before motion if an arm or grip cannot be read
@@ -999,7 +1004,7 @@ class VLAController(Generic, EasyResource):
             self._timings.clear()
 
             try:
-                if ee_pose:
+                if ee_pose or joint_limbs:
                     await limbs.start()
                 self._state = "running"
                 await self._loop(inference, self._buffer, gripper)
@@ -1145,7 +1150,10 @@ class VLAController(Generic, EasyResource):
             try:
                 if self._limbs is not None:
                     nominal_t, send_t = schedule.nominal(), self._clock()
-                    clamped = await self._limbs.command(action, first=first)
+                    if isinstance(self._limbs, JointLimbs):
+                        clamped = await self._limbs.command(action, first=first, nominal=schedule.nominal)
+                    else:
+                        clamped = await self._limbs.command(action, first=first)
                     first = False
                     measured = self._limbs.last_measured  # joints limbs only
                     self._trace.append((

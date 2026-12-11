@@ -39,8 +39,9 @@ outside `"ee-pose"` and `"joints"`.
 
 `action_space: "joints"` with `limbs` (name, arm, a required do_command gripper; no `frame` or
 `reference_frame`) drives several arms in joint space. It rejects top-level `arm`,
-`state_joint_indices`, `state_units`/`action_units`, a non-`none` `gripper`, `motion`,
-`arm_write: "stream"` and `safety.joint_limits_degs` (indexed by one arm's action vector).
+`state_joint_indices`, `state_units`/`action_units`, a non-`none` `gripper`, `motion`
+and `safety.joint_limits_degs` (indexed by one arm's action vector). `arm_write: "stream"` opens one
+trajectory stream per arm.
 
 `smooth_rows` (default 7, 0 under `"delta-ee"`, `"ee-pose"` and joints limbs, where a non-zero value is refused) filters each landing chunk
 with a zero-phase quadratic fit over that many rows, removing tick-to-tick
@@ -835,10 +836,6 @@ class ControllerConfig:
                 raise ConfigError(
                     f"stream_hz={stream_hz} is below fps={fps}: interpolation needs at "
                     "least one point per tick"
-                )
-            if joint_limbs:
-                raise ConfigError(
-                    'arm_write="stream" is not supported with limbs yet: use "setpoint"'
                 )
             if ee_pose:
                 raise ConfigError(

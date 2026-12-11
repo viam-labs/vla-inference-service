@@ -9,7 +9,8 @@ the converter's multi-arm joints layout. Joints are degrees; each grip is normal
 Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
-service's stop path stops every arm. A read that hangs past rpc_timeout_s also stops the run: unlike
+service's stop path stops every arm. Under arm_write="stream" each arm gets its own `ArmStream`, opened by
+`start()` and half-closed by `stop()` before the arms are stopped; a stream fault raises on the next command. A read that hangs past rpc_timeout_s also stops the run: unlike
 single-arm joints, there is no starvation_grace_ticks tolerance (as under ee-pose).
 
 `command` returns whether anything was clamped; that counts grip clips too (like ee_pose.Limbs), where
@@ -19,7 +20,7 @@ single-arm joints mode counts only delta/limit clamps.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from viam.proto.component.arm import JointPositions
@@ -28,6 +29,7 @@ from .config import LimbConfig
 from .ee_pose import _bounded
 from .gripper import GripperAdapter, GripperWriter
 from .safety import SafetyError, SafetyLayer
+from .trajectory import ArmStream
 
 
 class JointLimbs:
@@ -40,7 +42,9 @@ class JointLimbs:
         safety: SafetyLayer,
         rpc_timeout_s: float,
         arm_move_extra: Mapping[str, Any],
+        stream: Mapping[str, Any] | None = None,
     ) -> None:
+        """`stream`: ArmStream's fps, stream_hz and interp under arm_write="stream"; None writes setpoints."""
         if len(grippers) != len(limbs):
             raise ValueError("one gripper adapter per limb")
         self._limbs = list(limbs)
@@ -53,6 +57,9 @@ class JointLimbs:
         self._joints: list[int] | None = None  # joints per arm, from the first read
         self._sent: np.ndarray | None = None
         self._measured: np.ndarray | None = None
+        self._stream_cfg = dict(stream) if stream is not None else None
+        self._streams: list[ArmStream] = []
+        self._points_closed = 0
 
     @property
     def last_sent(self) -> np.ndarray | None:
@@ -62,6 +69,10 @@ class JointLimbs:
     def last_measured(self) -> np.ndarray | None:
         """The state row read for the last command (the trace's measured column)."""
         return self._measured
+
+    @property
+    def points_sent(self) -> int:
+        return self._points_closed + sum(s.points_sent for s in self._streams)
 
     @property
     def width(self) -> int:
@@ -92,8 +103,22 @@ class JointLimbs:
     async def read_state(self) -> np.ndarray:
         return np.concatenate(await self._read())
 
-    async def command(self, action: np.ndarray, *, first: bool) -> bool:
-        """Check, clamp and write one row. Returns whether any value was clamped."""
+    async def start(self) -> None:
+        """Under stream, open one trajectory stream per arm from where it is now; a no-op for setpoints."""
+        if self._stream_cfg is None:
+            return
+        cfg = self._stream_cfg
+        for limb, cur in zip(self._limbs, await self._read()):
+            stream = ArmStream(self._arms[limb.arm], fps=cfg["fps"], stream_hz=cfg["stream_hz"],
+                               extra=dict(self._extra), interp=cfg["interp"])
+            self._streams.append(stream)
+            await stream.start(list(cur[:-1]))
+
+    async def command(self, action: np.ndarray, *, first: bool, nominal: Callable[[], float] | None = None) -> bool:
+        """Check, clamp and write one row. Returns whether any value was clamped.
+
+        `nominal` is the tick's TickSchedule.nominal, asked after the reads (as single-arm stream does) to stamp
+        streamed points; setpoints ignore it."""
         current = await self._read()
         self._measured = np.concatenate(current)
         row = np.asarray(action, dtype=np.float64)
@@ -110,19 +135,33 @@ class JointLimbs:
             safe.append(self._safety.apply(seg, cur))
         clamped = sum(counts.values()) != before
         self._sent = np.concatenate(safe)
-        await asyncio.gather(*(
-            _bounded(self._arms[l.arm].move_to_joint_positions(JointPositions(values=[float(v) for v in s[:-1]]),
-                                                              extra=dict(self._extra)),
-                     self._rpc_s, f"{l.arm}.move_to_joint_positions")
-            for l, s in zip(self._limbs, safe)))
+        if self._streams:
+            for stream in self._streams:
+                stream.check()
+            nominal_t = nominal() if nominal is not None else 0.0
+            for stream, s in zip(self._streams, safe):
+                await stream.send([float(v) for v in s[:-1]], nominal_t)
+        else:
+            await asyncio.gather(*(
+                _bounded(self._arms[l.arm].move_to_joint_positions(JointPositions(values=[float(v) for v in s[:-1]]),
+                                                                  extra=dict(self._extra)),
+                         self._rpc_s, f"{l.arm}.move_to_joint_positions")
+                for l, s in zip(self._limbs, safe)))
         for writer, s in zip(self._writers, safe):
             await writer.submit(float(s[-1]))
         return clamped
 
     async def stop(self) -> None:
-        """Best effort: drop pending grip writes, stop every arm."""
+        """Best effort: drop pending grip writes, half-close any streams, stop every arm."""
         for writer in self._writers:
             writer.drop()
+        streams, self._streams = self._streams, []
+        for stream in streams:
+            try:
+                await stream.close()
+            except Exception:  # noqa: BLE001 - stopping must not raise
+                pass
+            self._points_closed += stream.points_sent
         for arm in self._arms.values():
             try:
                 await _bounded(arm.stop(), self._rpc_s, "arm.stop")

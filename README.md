@@ -377,7 +377,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `jpeg_quality` | integer, 0–100 | `90` | |
 | `image_fit` | `pad` \| `stretch_bicubic` | `"pad"`, or `"stretch_bicubic"` under `delta-ee` | How a camera frame is resized onto the wire `(h, w)` — `specs.preprocess_image_size` when the policy reports one, else the checkpoint's declared shape — whenever the frame's shape differs from it. See below. |
 | `arm_move_extra` | object | `{"wait": false, "waitAtEnd": false, "interpolate": false}` | The `extra` struct sent with every `move_to_joint_positions`. Replaces the default wholesale; `{}` sends nothing. See [Arm writes do not wait for settle](#arm-writes-do-not-wait-for-settle). |
-| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
+| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only, one arm or `limbs`. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_hz` | number | `100.0` | `arm_write: "stream"` only. Must be ≥ `fps` — interpolation needs at least one point per tick. Rounded to a whole number of points per tick, so the actual rate is that count × `fps`, not `stream_hz` itself — `100` at `fps: 30` runs at 90 Hz. |
 | `stream_lead_s` | number, 0–1 | `0` | `arm_write: "stream"` only. How far ahead of its stamp each streamed point is sampled, to cover the servo's response time. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_interp` | `linear` \| `cubic` | `"cubic"` | `arm_write: "stream"` only. How each tick is densified: `"cubic"` keeps velocity continuous across knots; `"linear"` steps velocity at each one. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
@@ -476,6 +476,11 @@ its grip (normalized closure, `0` = open): `[left joints..., left grip, right jo
 arms give 14 columns. The joint count per arm is read from the arm at start. Every arm is checked and clamped
 against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
 arms and grippers are written each tick.
+
+`arm_write: "stream"` works here as it does for one arm: each arm gets its own trajectory stream over
+`move_through_joint_positions_streamed`, every stream is half-closed before the arms are stopped, and
+`status.stream_points_sent` counts across all of them. Use it when a driver's `move_to_joint_positions` waits for
+the arm to settle, as Viam drivers do, so writes would otherwise eat the tick.
 
 Start is refused before any motion when:
 

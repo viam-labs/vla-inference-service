@@ -3203,6 +3203,21 @@ async def test_joints_limbs_run_both_arms_and_grippers():
     assert deps["la"].stopped and deps["ra"].stopped
 
 
+async def test_joints_limbs_stream_runs_both_arms():
+    deps = _jl_deps()
+    svc = _svc(_jl_config(arm_write="stream"), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: len(deps["la"].stream_points) > 10 and len(deps["ra"].stream_points) > 10,
+                      "both arms streaming")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert status["stream_points_sent"] > 0
+    assert not deps["la"].moves and not deps["ra"].moves  # no move_to_joint_positions under stream
+    assert deps["la"].stream_closed and deps["ra"].stream_closed
+    assert deps["la"].stopped and deps["ra"].stopped
+
+
 class _OffsetPolicy(_EchoPolicy):
     """Holds the observed state but adds `offsets[i]` to arm i's six joints (grips untouched)."""
 
