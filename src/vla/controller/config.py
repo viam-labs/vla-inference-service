@@ -36,6 +36,11 @@ joints-only `safety` keys: the `limbs` carry the arms and grippers, and the row
 layout is fixed (mm, rotation rows, normalized grips). Conversely `limbs`,
 `motion`, `safety.max_start_delta_mm` and `safety.max_lead_mm` are rejected outside `"ee-pose"`.
 
+`action_space: "joints"` with `limbs` (name, arm, a required do_command gripper; no `frame` or
+`reference_frame`) drives several arms in joint space. It rejects top-level `arm`,
+`state_joint_indices`, `state_units`/`action_units`, a non-`none` `gripper`, `motion`,
+`arm_write: "stream"` and `safety.joint_limits_degs` (indexed by one arm's action vector).
+
 `smooth_rows` (default 7, 0 under `"delta-ee"` and `"ee-pose"`) filters each landing chunk
 with a zero-phase quadratic fit over that many rows, removing tick-to-tick
 jitter in the policy's output without lag. The crossfade (`blend_s`), the
@@ -553,16 +558,23 @@ class LimbConfig:
     gripper: dict[str, Any]
 
 
-def _parse_limbs(raw: Any) -> tuple[LimbConfig, ...]:
+def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, ...]:
     if not isinstance(raw, list) or not raw:
         raise ConfigError(
             f'limbs is required under action_space="{EE_POSE}" and must be a non-empty list'
+            if action_space == EE_POSE
+            else f'limbs must be a non-empty list under action_space="{action_space}"'
         )
+    joints = action_space == JOINTS
     limbs = []
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise ConfigError(f"limbs[{i}] must be an object, got {entry!r}")
-        for key in ("name", "arm", "frame"):
+        if joints:
+            for key in ("frame", "reference_frame"):
+                if key in entry:
+                    raise ConfigError(f'limbs[{i}].{key} only applies to action_space="{EE_POSE}"')
+        for key in ("name", "arm") if joints else ("name", "arm", "frame"):
             if not entry.get(key):
                 raise ConfigError(f"limbs[{i}].{key} is required")
         grip = entry.get("gripper")
@@ -583,7 +595,7 @@ def _parse_limbs(raw: Any) -> tuple[LimbConfig, ...]:
             LimbConfig(
                 name=as_str(entry["name"], f"limbs[{i}].name"),
                 arm=as_str(entry["arm"], f"limbs[{i}].arm"),
-                frame=as_str(entry["frame"], f"limbs[{i}].frame"),
+                frame="" if joints else as_str(entry["frame"], f"limbs[{i}].frame"),
                 gripper={
                     **grip,
                     "type": "do_command",
@@ -593,7 +605,7 @@ def _parse_limbs(raw: Any) -> tuple[LimbConfig, ...]:
                 },
             )
         )
-    for key in ("name", "frame"):
+    for key in ("name", "arm") if joints else ("name", "frame"):
         values = [getattr(lb, key) for lb in limbs]
         if len(set(values)) != len(values):
             raise ConfigError(f"limbs[].{key} must be unique, got {values}")
@@ -658,7 +670,7 @@ class ControllerConfig:
     duration_warn_s: float = DEFAULT_DURATION_WARN_S
     stale_frame_warn_s: float = STALE_FRAME_WARN_S
     safety: SafetyConfig = field(default_factory=SafetyConfig)
-    # ee-pose only (empty/"" otherwise): the limbs and the motion service that streams them.
+    # ee-pose or joints-with-limbs (empty/"" otherwise): the limbs and the motion service that streams them.
     limbs: tuple[LimbConfig, ...] = ()
     motion: str = ""
 
@@ -679,6 +691,8 @@ class ControllerConfig:
         delta_ee = action_space == DELTA_EE
         ee_pose = action_space == EE_POSE
 
+        joint_limbs = action_space == JOINTS and raw.get("limbs") is not None
+
         if ee_pose:
             for key in ("arm", "state_joint_indices", "state_units", "action_units"):
                 if raw.get(key) is not None:
@@ -689,6 +703,16 @@ class ControllerConfig:
             arm = ""
             limbs = _parse_limbs(raw.get("limbs"))
             motion = as_str(raw.get("motion", "builtin"), "motion")
+        elif joint_limbs:
+            for key in ("arm", "state_joint_indices", "state_units", "action_units", "motion"):
+                if raw.get(key) is not None:
+                    raise ConfigError(
+                        f'{key} does not apply to action_space="{JOINTS}" with limbs: the limbs '
+                        "carry the arms and grippers. Remove it."
+                    )
+            arm = ""
+            limbs = _parse_limbs(raw["limbs"], action_space=JOINTS)
+            motion = ""
         else:
             for key in ("limbs", "motion"):
                 if raw.get(key) is not None:
@@ -728,6 +752,8 @@ class ControllerConfig:
             raise ConfigError(
                 f'gripper does not apply to action_space="{EE_POSE}": each limb names its own gripper'
             )
+        if joint_limbs and gripper_type != "none":
+            raise ConfigError("gripper does not apply with limbs: each limb names its own gripper")
         if delta_ee and gripper_type != "none":
             # The recording captured EndPosition and six joint values, no
             # gripper component and no seventh joint, so the checkpoint has no
@@ -744,6 +770,11 @@ class ControllerConfig:
             raw.get("safety") or {}, fps=fps, action_space=action_space
         )
 
+        if joint_limbs and safety.joint_limits_degs is not None:
+            raise ConfigError(
+                "safety.joint_limits_degs is not supported with limbs yet: it is indexed by "
+                "one arm's action vector"
+            )
         if safety.joint_limits_degs is not None and indices:
             check_joint_limits_len(safety.joint_limits_degs, len(indices), gripper_type)
 
@@ -785,6 +816,10 @@ class ControllerConfig:
                     f"stream_hz={stream_hz} is below fps={fps}: interpolation needs at "
                     "least one point per tick"
                 )
+            if joint_limbs:
+                raise ConfigError(
+                    'arm_write="stream" is not supported with limbs yet: use "setpoint"'
+                )
             if ee_pose:
                 raise ConfigError(
                     'arm_write="stream" does not apply to action_space="ee-pose": '
@@ -806,7 +841,7 @@ class ControllerConfig:
         # move_to_position runs the arm's motion planner and a do_command
         # gripper's "set" may block until the jaws stop; both are slow on a
         # healthy machine, so their floor is higher.
-        slow_rpcs = delta_ee or ee_pose or gripper_type == "do_command"
+        slow_rpcs = delta_ee or ee_pose or joint_limbs or gripper_type == "do_command"
         rpc_timeout_s = positive("rpc_timeout_s", max(5.0 if slow_rpcs else 2.0, 10.0 / fps))
 
         return ControllerConfig(
@@ -880,8 +915,10 @@ class ControllerConfig:
         )
 
     def dependencies(self) -> list[str]:
-        if self.action_space == EE_POSE:
-            deps = [self.policy_service, self.motion, *self.cameras.values()]
+        if self.limbs:
+            deps = [self.policy_service, *self.cameras.values()]
+            if self.action_space == EE_POSE:
+                deps.append(self.motion)
             for limb in self.limbs:
                 deps += [limb.arm, limb.gripper["name"]]
             return list(dict.fromkeys(deps))

@@ -1112,6 +1112,83 @@ def test_ee_pose_rejects_non_do_command_limb_gripper():
         ControllerConfig.parse(raw)
 
 
+# --- action_space="joints" with limbs ---------------------------------------
+
+def _jl(**overrides):
+    raw = {
+        "policy_service": "p",
+        "cameras": {"top": "cam"},
+        "limbs": [
+            {"name": "left", "arm": "la",
+             "gripper": {"name": "lg", "open_value": 100.0, "closed_value": 0.0}},
+            {"name": "right", "arm": "ra",
+             "gripper": {"name": "rg", "open_value": 100.0, "closed_value": 0.0}},
+        ],
+    }
+    raw.update(overrides)
+    return raw
+
+
+def test_joints_limbs_parse():
+    cfg = ControllerConfig.parse(_jl())
+    assert cfg.action_space == "joints"
+    assert [l.name for l in cfg.limbs] == ["left", "right"]
+    assert cfg.arm == "" and cfg.motion == ""
+    assert all(l.frame == "" for l in cfg.limbs)
+
+
+def test_joints_limbs_dependencies_and_rpc_timeout():
+    cfg = ControllerConfig.parse(_jl())
+    assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}
+    assert cfg.rpc_timeout_s == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"arm": "a"}, "arm"),
+        ({"gripper": {"type": "do_command", "name": "g", "open_value": 1, "closed_value": 0}}, "gripper"),
+        ({"state_joint_indices": [0]}, "state_joint_indices"),
+        ({"state_units": "radians"}, "state_units"),
+        ({"action_units": "radians"}, "action_units"),
+        ({"arm_write": "stream"}, "arm_write"),
+        ({"safety": {"joint_limits_degs": [[-1, 1]]}}, "joint_limits_degs"),
+        ({"motion": "builtin"}, "motion"),
+    ],
+)
+def test_joints_limbs_rejects(overrides, match):
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(_jl(**overrides))
+
+
+@pytest.mark.parametrize(
+    "limb_patch, match",
+    [
+        ({"frame": "f"}, "frame"),
+        ({"reference_frame": "world"}, "reference_frame"),
+        ({"gripper": None}, "gripper"),
+    ],
+)
+def test_joints_limbs_rejects_bad_limb(limb_patch, match):
+    raw = _jl()
+    limb = {**raw["limbs"][0], **limb_patch}
+    raw["limbs"][0] = {k: v for k, v in limb.items() if v is not None}
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_rejects_duplicate_arms():
+    raw = _jl()
+    raw["limbs"][1]["arm"] = "la"
+    with pytest.raises(ConfigError, match="unique"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_without_limbs_still_requires_arm():
+    with pytest.raises(ConfigError, match="arm is required"):
+        ControllerConfig.parse({"policy_service": "p", "cameras": {"top": "cam"}})
+
+
 def test_cameras_as_a_list_parses_and_declares_dependencies():
     cfg = ControllerConfig.parse({**BASE, "cameras": ["overhead-cam", "wrist-cam"]})
     assert cfg.cameras_inferred
