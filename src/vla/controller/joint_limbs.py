@@ -10,6 +10,9 @@ Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
 service's stop path stops every arm.
+
+`command` returns whether anything was clamped; that counts grip clips too (like ee_pose.Limbs), where
+single-arm joints mode counts only delta/limit clamps.
 """
 
 from __future__ import annotations
@@ -21,15 +24,9 @@ import numpy as np
 from viam.proto.component.arm import JointPositions
 
 from .config import LimbConfig
+from .ee_pose import _bounded
 from .gripper import GripperAdapter, GripperWriter
 from .safety import SafetyError, SafetyLayer
-
-
-async def _bounded(aw: Any, timeout_s: float, what: str) -> Any:
-    try:
-        return await asyncio.wait_for(aw, timeout_s)
-    except asyncio.TimeoutError:
-        raise TimeoutError(f"{what} did not return within {timeout_s}s") from None
 
 
 class JointLimbs:

@@ -52,14 +52,14 @@ async def test_each_limb_is_clamped_against_its_own_arm():
 
 
 async def test_first_command_refuses_a_far_target():
-    limbs, *_ = _limbs()
+    limbs, arms, *_ = _limbs()
     with pytest.raises(SafetyError):
         await limbs.command(np.array([0.0] * 6 + [0.0] + [90.0] * 6 + [1.0]), first=True)
+    assert not arms["la"].moves and not arms["ra"].moves
 
 
 async def test_wrong_width_is_refused():
     limbs, *_ = _limbs()
-    await limbs.read_state()
     with pytest.raises(SafetyError, match="14"):
         await limbs.command(np.zeros(13), first=False)
 
@@ -67,7 +67,7 @@ async def test_wrong_width_is_refused():
 async def test_one_failed_write_raises_and_stop_stops_every_arm():
     limbs, arms, _, _ = _limbs()
     arms["ra"].fail_next_move = True
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="arm move failed"):
         await limbs.command(np.array([0.0] * 6 + [0.0] + [10.0] * 6 + [1.0]), first=False)
     await limbs.stop()
     assert arms["la"].stopped and arms["ra"].stopped
