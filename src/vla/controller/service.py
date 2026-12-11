@@ -140,12 +140,22 @@ class TickSchedule:
     past and the driver would send them as a burst. Catching up is stream-only
     (`catch_up=False` restarts the grid after any late tick): without a stamped
     grid, shortened ticks would pack arm commands closer than a full period.
+
+    A tick later than `max_late_s` raises instead: the process was frozen or
+    starved (SIGSTOP, swap, a long pause) and resuming would drive the arms from
+    a stale chunk. No RPC timeout catches that, since nothing ran meanwhile.
     """
 
     def __init__(
-        self, period: float, clock: Callable[[], float], *, catch_up: bool = True
+        self,
+        period: float,
+        clock: Callable[[], float],
+        *,
+        catch_up: bool = True,
+        max_late_s: float = math.inf,
     ) -> None:
         self._catch_up = catch_up
+        self._max_late_s = max_late_s
         self.period = period
         self._clock = clock
         self._anchor: float | None = None
@@ -180,6 +190,12 @@ class TickSchedule:
         return max(0.0, deadline - now)
 
     def _reanchor(self, now: float, late_by: float) -> None:
+        if late_by > self._max_late_s:
+            raise RuntimeError(
+                f"control loop ran {late_by:.2f}s late (max {self._max_late_s:.2f}s, "
+                "2 x rpc_timeout_s): the process was frozen or starved; stopping "
+                "rather than resuming from a stale chunk"
+            )
         LOGGER.warning(
             "tick overran its slot by %.4fs (more than one %.4fs period); re-anchoring "
             "the tick schedule rather than replaying the missed ticks as a burst",
@@ -1077,8 +1093,13 @@ class VLAController(Generic, EasyResource):
     ) -> None:
         cfg = self._cfg
         arm = None if cfg.limbs else self._resource(cfg.arm)
+        # A tick may legitimately carry a read and a write, each bounded by
+        # rpc_timeout_s; later than both together, the process itself stalled.
         schedule = self._schedule = TickSchedule(
-            1.0 / cfg.fps, self._clock, catch_up=cfg.arm_write == "stream"
+            1.0 / cfg.fps,
+            self._clock,
+            catch_up=cfg.arm_write == "stream",
+            max_late_s=2 * cfg.rpc_timeout_s,
         )
         lead = self._sample_lead_s()
         delta_ee = cfg.action_space == DELTA_EE
