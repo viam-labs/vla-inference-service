@@ -42,7 +42,7 @@ outside `"ee-pose"` and `"joints"`.
 `state_joint_indices`, `state_units`/`action_units`, a non-`none` `gripper`, `motion`,
 `arm_write: "stream"` and `safety.joint_limits_degs` (indexed by one arm's action vector).
 
-`smooth_rows` (default 7, 0 under `"delta-ee"` and `"ee-pose"`) filters each landing chunk
+`smooth_rows` (default 7, 0 under `"delta-ee"`, `"ee-pose"` and joints limbs, where a non-zero value is refused) filters each landing chunk
 with a zero-phase quadratic fit over that many rows, removing tick-to-tick
 jitter in the policy's output without lag. The crossfade (`blend_s`), the
 trigger's lead (`margin_s`) are fixed by parse(), not configured;
@@ -786,11 +786,16 @@ class ControllerConfig:
             check_joint_limits_len(safety.joint_limits_degs, len(indices), gripper_type)
 
         smooth_rows = as_int(
-            raw.get("smooth_rows", 0 if (delta_ee or ee_pose) else 7), "smooth_rows", minimum=0
+            raw.get("smooth_rows", 0 if (delta_ee or ee_pose or joint_limbs) else 7), "smooth_rows", minimum=0
         )
         if smooth_rows and smooth_rows % 2 == 0:
             raise ConfigError(
                 f"smooth_rows={smooth_rows} must be odd (a window centred on each row) or 0 for off"
+            )
+        if joint_limbs and smooth_rows:
+            raise ConfigError(
+                f"smooth_rows={smooth_rows} is not supported with limbs yet: smoothing would overshoot "
+                "the interleaved grip columns"
             )
         if delta_ee and smooth_rows:
             raise ConfigError(

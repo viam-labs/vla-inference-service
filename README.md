@@ -485,7 +485,8 @@ Start is refused before any motion when:
   name the same components, in the same order, as the limbs. Order `limbs` as the arms were passed to training
   (`--arms`), each gripper with its arm.
 
-A failure while running stops every arm. `state_joint_indices` and the single-arm `gripper` block do not apply.
+`smooth_rows` defaults to 0 here and a non-zero value is refused: smoothing would overshoot the interleaved grip
+columns. A failure while running, a hung read included, stops every arm (there is no `starvation_grace_ticks` tolerance for reads). `state_joint_indices` and the single-arm `gripper` block do not apply.
 
 ### `image_fit`
 

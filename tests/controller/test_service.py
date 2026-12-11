@@ -3203,6 +3203,87 @@ async def test_joints_limbs_run_both_arms_and_grippers():
     assert deps["la"].stopped and deps["ra"].stopped
 
 
+class _OffsetPolicy(_EchoPolicy):
+    """Holds the observed state but adds `offsets[i]` to arm i's six joints (grips untouched)."""
+
+    def __init__(self, offsets=(1.0, 2.0), **kw):
+        super().__init__(**kw)
+        self.offsets = offsets
+
+    async def do_command(self, command, **kwargs):
+        if command.get("command") == "infer":
+            self.infer_calls += 1
+            state = np.asarray(command["state"]["values"], dtype=np.float32)
+            chunk = np.tile(state, (self.n, 1))
+            chunk[:, 0:6] += self.offsets[0]
+            chunk[:, 7:13] += self.offsets[1]
+            return {"actions": encode_matrix(chunk), "raw_actions": encode_matrix(chunk), "latency_s": 0.001}
+        return await FakePolicyClient.do_command(self, command, **kwargs)
+
+
+def _offset_deps(offsets):
+    deps = _jl_deps()
+    deps["p"] = _OffsetPolicy(offsets=offsets, action_dim=14, state_dim=14, n=8, state_names=_JL_NAMES)
+    deps["la"] = FakeArm(positions=[10.0] * 6)
+    deps["ra"] = FakeArm(positions=[20.0] * 6)
+    return deps
+
+
+async def test_joints_limbs_each_arm_gets_its_own_slice():
+    deps = _offset_deps((1.0, 2.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: deps["la"].moves and deps["ra"].moves, "both arms moving")
+    await svc.do_command({"command": "stop"})
+    assert list(deps["la"].moves[0].values) == pytest.approx([11.0] * 6)
+    assert list(deps["ra"].moves[0].values) == pytest.approx([22.0] * 6)
+
+
+async def test_joints_limbs_far_first_target_refuses_without_moving():
+    deps = _offset_deps((1.0, 170.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+    assert deps["la"].stopped >= 1 and deps["ra"].stopped >= 1
+
+
+async def test_joints_limbs_read_failure_at_start_refuses_before_motion():
+    deps = _jl_deps()
+
+    async def boom(**kwargs):
+        raise RuntimeError("arm offline")
+
+    deps["ra"].get_joint_positions = boom
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "could not read" in status["last_error"] and "arm offline" in status["last_error"]
+    assert svc._limbs is None
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_state_dim_only_mismatch():
+    deps = _jl_deps()
+    deps["p"].state_dim = 13
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "14" in status["last_error"] and "state_dim=13" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_trace_records_the_measured_state():
+    deps = _offset_deps((1.0, 2.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: deps["la"].moves, "a move")
+    await svc.do_command({"command": "stop"})
+    trace = await svc.do_command({"command": "trace"})
+    assert trace["measured"][0] == pytest.approx([10.0] * 6 + [0.0] + [20.0] * 6 + [0.0])
+
+
 async def test_joints_limbs_refuse_wrong_policy_width():
     deps = _jl_deps(action_dim=13, state_names=None)
     svc = _svc(_jl_config(), deps)

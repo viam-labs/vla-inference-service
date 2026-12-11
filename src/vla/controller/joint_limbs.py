@@ -9,7 +9,8 @@ the converter's multi-arm joints layout. Joints are degrees; each grip is normal
 Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
-service's stop path stops every arm.
+service's stop path stops every arm. A read that hangs past rpc_timeout_s also stops the run: unlike
+single-arm joints, there is no starvation_grace_ticks tolerance (as under ee-pose).
 
 `command` returns whether anything was clamped; that counts grip clips too (like ee_pose.Limbs), where
 single-arm joints mode counts only delta/limit clamps.
@@ -51,10 +52,16 @@ class JointLimbs:
         self._extra = dict(arm_move_extra)
         self._joints: list[int] | None = None  # joints per arm, from the first read
         self._sent: np.ndarray | None = None
+        self._measured: np.ndarray | None = None
 
     @property
     def last_sent(self) -> np.ndarray | None:
         return self._sent
+
+    @property
+    def last_measured(self) -> np.ndarray | None:
+        """The state row read for the last command (the trace's measured column)."""
+        return self._measured
 
     @property
     def width(self) -> int:
@@ -88,6 +95,7 @@ class JointLimbs:
     async def command(self, action: np.ndarray, *, first: bool) -> bool:
         """Check, clamp and write one row. Returns whether any value was clamped."""
         current = await self._read()
+        self._measured = np.concatenate(current)
         row = np.asarray(action, dtype=np.float64)
         if row.shape != (self.width,):
             raise SafetyError(f"a joints action for these limbs must have {self.width} dimensions, got {row.shape}")

@@ -1137,6 +1137,13 @@ def test_joints_limbs_parse():
     assert all(l.frame == "" for l in cfg.limbs)
 
 
+def test_joints_limbs_smooth_rows_defaults_off_and_refuses_nonzero():
+    assert ControllerConfig.parse(_jl()).smooth_rows == 0
+    assert ControllerConfig.parse(_jl(smooth_rows=0)).smooth_rows == 0
+    with pytest.raises(ConfigError, match="smooth_rows.*limbs"):
+        ControllerConfig.parse(_jl(smooth_rows=7))
+
+
 def test_joints_limbs_dependencies_and_rpc_timeout():
     cfg = ControllerConfig.parse(_jl())
     assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}
