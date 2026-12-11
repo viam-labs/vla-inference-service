@@ -124,8 +124,10 @@ class SafetyLayer:
                 "move the arm nearer the expected start pose, or raise the limit deliberately"
             )
 
-    def apply(self, action: np.ndarray, current: np.ndarray) -> np.ndarray:
+    def apply(self, action: np.ndarray, current: np.ndarray, joint_limits_degs=None) -> np.ndarray:
         """Clamp `action` into a safe range relative to `current`.
+
+        `joint_limits_degs` overrides the configured limits for this call (a limb's own, under limbs).
 
         Raises `SafetyError` for non-finite input or a dimension mismatch;
         otherwise always returns a same-shaped array (clamping, never
@@ -155,8 +157,9 @@ class SafetyLayer:
         out[joint_slice] = current[joint_slice] + capped
 
         # 4. joint limit clamp, action-vector order, optional.
-        if self.limits.joint_limits_degs:
-            for i, (lo, hi) in enumerate(self.limits.joint_limits_degs):
+        limits = joint_limits_degs or self.limits.joint_limits_degs
+        if limits:
+            for i, (lo, hi) in enumerate(limits):
                 if i >= joint_stop:
                     break
                 clamped = float(np.clip(out[i], lo, hi))

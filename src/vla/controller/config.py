@@ -40,7 +40,8 @@ outside `"ee-pose"` and `"joints"`.
 `action_space: "joints"` with `limbs` (name, arm, a required do_command gripper; no `frame` or
 `reference_frame`) drives several arms in joint space. It rejects top-level `arm`,
 `state_joint_indices`, `state_units`/`action_units`, a non-`none` `gripper`, `motion`
-and `safety.joint_limits_degs` (indexed by one arm's action vector). `arm_write: "stream"` opens one
+and `safety.joint_limits_degs` (indexed by one arm's action vector; give each limb its own
+`limbs[].joint_limits_degs` instead, which `"ee-pose"` rejects). `arm_write: "stream"` opens one
 trajectory stream per arm.
 
 `smooth_rows` (default 7, 0 under `"delta-ee"`, `"ee-pose"` and joints limbs, where a non-zero value is refused) filters each landing chunk
@@ -416,20 +417,20 @@ def _resolve_per_tick(
     return derived_delta
 
 
-def _parse_joint_limits(limits: Any) -> list[tuple[float, float]] | None:
+def _parse_joint_limits(limits: Any, key: str = "safety.joint_limits_degs") -> list[tuple[float, float]] | None:
     if limits is None:
         return None
     if not isinstance(limits, list):
-        raise ConfigError(f"safety.joint_limits_degs must be a list, got {limits!r}")
+        raise ConfigError(f"{key} must be a list, got {limits!r}")
     parsed: list[tuple[float, float]] = []
     for i, pair in enumerate(limits):
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-            raise ConfigError(f"safety.joint_limits_degs[{i}] must be [min, max]")
-        lo = as_float(pair[0], f"safety.joint_limits_degs[{i}][0]")
-        hi = as_float(pair[1], f"safety.joint_limits_degs[{i}][1]")
+            raise ConfigError(f"{key}[{i}] must be [min, max]")
+        lo = as_float(pair[0], f"{key}[{i}][0]")
+        hi = as_float(pair[1], f"{key}[{i}][1]")
         if hi <= lo:
             raise ConfigError(
-                f"safety.joint_limits_degs[{i}]: min {lo} must be below max {hi}"
+                f"{key}[{i}]: min {lo} must be below max {hi}"
             )
         parsed.append((lo, hi))
     return parsed
@@ -562,6 +563,8 @@ class LimbConfig:
     # ee-pose only: the frame poses are read and commanded in. Use `<arm>_origin` for a
     # checkpoint trained on the arm's `EndPosition`.
     reference_frame: str = "world"
+    # joints only: one [min, max] pair (degrees) per joint of this arm, grip excluded; None = no limit.
+    joint_limits_degs: list[tuple[float, float]] | None = None
 
 
 def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, ...]:
@@ -576,6 +579,8 @@ def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, 
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise ConfigError(f"limbs[{i}] must be an object, got {entry!r}")
+        if not joints and "joint_limits_degs" in entry:
+            raise ConfigError(f'limbs[{i}].joint_limits_degs only applies to action_space="{JOINTS}"')
         if joints:
             for key in ("frame", "reference_frame"):
                 if key in entry:
@@ -614,6 +619,7 @@ def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, 
                 reference_frame="world"
                 if joints
                 else as_str(entry.get("reference_frame", "world"), f"limbs[{i}].reference_frame"),
+                joint_limits_degs=_parse_joint_limits(entry.get("joint_limits_degs"), f"limbs[{i}].joint_limits_degs"),
             )
         )
     for key in ("name", "arm") if joints else ("name", "frame"):
@@ -793,8 +799,8 @@ class ControllerConfig:
 
         if joint_limbs and safety.joint_limits_degs is not None:
             raise ConfigError(
-                "safety.joint_limits_degs is not supported with limbs yet: it is indexed by "
-                "one arm's action vector"
+                "safety.joint_limits_degs does not apply with limbs: it is indexed by one arm's "
+                "action vector. Give each limb its own limbs[].joint_limits_degs"
             )
         if safety.joint_limits_degs is not None and indices:
             check_joint_limits_len(safety.joint_limits_degs, len(indices), gripper_type)

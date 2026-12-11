@@ -17,9 +17,10 @@ from vla.controller.safety import SafetyError, SafetyLayer
 pytestmark = pytest.mark.asyncio
 
 
-def _limbs(max_joint_delta_degs=8.0, stream=None):
+def _limbs(max_joint_delta_degs=8.0, stream=None, left_limits=None):
     cfgs = [
-        LimbConfig("left", "la", "", {"type": "do_command", "name": "lg", "open_value": 100.0, "closed_value": 0.0}),
+        LimbConfig("left", "la", "", {"type": "do_command", "name": "lg", "open_value": 100.0, "closed_value": 0.0},
+                   joint_limits_degs=left_limits),
         LimbConfig("right", "ra", "", {"type": "do_command", "name": "rg", "open_value": 100.0, "closed_value": 0.0}),
     ]
     arms = {"la": FakeArm(positions=[0.0] * 6), "ra": FakeArm(positions=[10.0] * 6)}
@@ -128,3 +129,13 @@ async def test_stop_closes_every_stream_before_any_arm_waits_on_another():
     assert asyncio.get_running_loop().time() - t0 < 0.35  # closed together, not one after the other
     assert order[:2] == ["close la", "close ra"]
     assert arms["la"].stopped and arms["ra"].stopped
+
+
+async def test_limb_joint_limits_clamp_that_arm_only_and_count():
+    limbs, arms, grips, safety = _limbs(left_limits=[(-1.0, 1.0)] * 6)
+    action = np.array([0.0, 3.0, -3.0, 0.5, 0.0, 0.0] + [1.0] + [13.0] * 6 + [0.0])
+    assert await limbs.command(action, first=False) is True
+    assert list(arms["la"].moves[-1].values) == [0.0, 1.0, -1.0, 0.5, 0.0, 0.0]
+    assert list(arms["ra"].moves[-1].values) == [13.0] * 6  # no limits on the right arm
+    assert safety.clamp_counts["limit"] == 2
+    assert grips["lg"].position == pytest.approx(0.0)  # grip 1.0 = closed, never limited

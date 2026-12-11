@@ -6,6 +6,8 @@ Row layout, state and action alike, limbs in config order:
 
 the converter's multi-arm joints layout. Joints are degrees; each grip is normalized closure, 0 = open.
 
+Each limb's `joint_limits_degs` (optional, one pair per arm joint, never the grip) is passed to that call, so its
+clamps are counted under "limit" like single-arm's.
 Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
@@ -103,6 +105,14 @@ class JointLimbs:
         self._joints = [len(j.values) for j in joints]
         return [np.array([*j.values, g], dtype=np.float64) for j, g in zip(joints, grips)]
 
+    def check_limits(self) -> None:
+        """Refuse a limb whose joint_limits_degs does not give one pair per joint of its arm (after read_state)."""
+        for limb, n in zip(self._limbs, self.joint_counts):
+            if limb.joint_limits_degs is not None and len(limb.joint_limits_degs) != n:
+                raise RuntimeError(
+                    f"limbs[{limb.name}].joint_limits_degs has {len(limb.joint_limits_degs)} entries, but "
+                    f"arm {limb.arm} has {n} joints: one [min, max] per joint, the grip excluded")
+
     async def read_state(self) -> np.ndarray:
         return np.concatenate(await self._read())
 
@@ -130,12 +140,12 @@ class JointLimbs:
         counts = self._safety.clamp_counts
         before = sum(counts.values())
         safe, start = [], 0
-        for cur in current:
+        for limb, cur in zip(self._limbs, current):
             seg = row[start:start + len(cur)]
             start += len(cur)
             if first:
                 self._safety.check_start(seg, cur)
-            safe.append(self._safety.apply(seg, cur))
+            safe.append(self._safety.apply(seg, cur, limb.joint_limits_degs))
         clamped = sum(counts.values()) != before
         self._sent = np.concatenate(safe)
         if self._streams:
