@@ -394,7 +394,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | `ee-pose` only. One object per limb: `name`, `arm`, `frame` (the component whose world pose is read and commanded), and a `do_command` `gripper` block. See [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose world pose is read and commanded), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -452,6 +452,40 @@ by planning there, and check `measured_fps` against `fps` before trusting the re
 Because the action is relative, the next tick simply recomposes from the measured pose,
 so a refusal is logged and the tick skipped. Consecutive refusals are bounded by
 `starvation_grace_ticks`, so a genuinely stuck arm still halts.
+
+#### Several arms under `joints`
+
+For a checkpoint trained on several arms at once (the converter's multi-arm `joints` layout, for instance an
+ALOHA bimanual ACT), give `limbs` instead of `arm` and `gripper`:
+
+```json
+{
+  "action_space": "joints",
+  "policy_service": "vla-policy",
+  "cameras": { "observation.images.top": "cam-top" },
+  "limbs": [
+    { "name": "left",  "arm": "left-arm",  "gripper": { "name": "left-gripper",  "open_value": 100.0, "closed_value": 0.0 } },
+    { "name": "right", "arm": "right-arm", "gripper": { "name": "right-gripper", "open_value": 100.0, "closed_value": 0.0 } }
+  ],
+  "fps": 50.0
+}
+```
+
+State and action rows are the limbs in config order, each limb its arm's joints (degrees, Viam order) followed by
+its grip (normalized closure, `0` = open): `[left joints..., left grip, right joints..., right grip]`. Two six-joint
+arms give 14 columns. The joint count per arm is read from the arm at start. Every arm is checked and clamped
+against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
+arms and grippers are written each tick.
+
+Start is refused before any motion when:
+
+- an arm or gripper cannot be read;
+- the policy's `state_dim` or `action_dim` is not the width the arms give;
+- the checkpoint's `state_names` (from `meta/info.json`, as `component.joint_n` / `component.position`) do not
+  name the same components, in the same order, as the limbs. Order `limbs` as the arms were passed to training
+  (`--arms`), each gripper with its arm.
+
+A failure while running stops every arm. `state_joint_indices` and the single-arm `gripper` block do not apply.
 
 ### `image_fit`
 

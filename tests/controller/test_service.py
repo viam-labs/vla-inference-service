@@ -3140,6 +3140,98 @@ async def test_ee_pose_status_counts_clamps_made_in_limbs():
 
 
 # ---------------------------------------------------------------------------
+# action_space="joints" with limbs
+# ---------------------------------------------------------------------------
+
+_JL_NAMES = (
+    [f"la.joint_{i}" for i in range(6)] + ["lgrip.position"]
+    + [f"ra.joint_{i}" for i in range(6)] + ["rgrip.position"]
+)
+
+
+def _jl_config(**overrides):
+    attrs = {
+        "policy_service": "p",
+        "cameras": {"observation.images.top": "cam"},
+        "limbs": [
+            {"name": "left", "arm": "la",
+             "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+            {"name": "right", "arm": "ra",
+             "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+        ],
+        "fps": 50.0,
+    }
+    attrs.update(overrides)
+    s = Struct()
+    s.update(attrs)
+    return ServiceConfig(name="c", api="rdk:service:generic", model="viam-labs:vla:controller", attributes=s)
+
+
+class _EchoPolicy(FakePolicyClient):
+    """Answers every infer with the observed state repeated: hold still."""
+
+    async def do_command(self, command, **kwargs):
+        if command.get("command") == "infer":
+            self.infer_calls += 1
+            state = np.asarray(command["state"]["values"], dtype=np.float32)
+            chunk = np.tile(state, (self.n, 1))
+            return {"actions": encode_matrix(chunk), "raw_actions": encode_matrix(chunk), "latency_s": 0.001}
+        return await super().do_command(command, **kwargs)
+
+
+def _jl_deps(action_dim=14, state_names=_JL_NAMES):
+    return {
+        "p": _EchoPolicy(action_dim=action_dim, state_dim=action_dim, n=8, state_names=state_names),
+        "cam": FakeCamera(),
+        "la": FakeArm(positions=[0.0] * 6),
+        "ra": FakeArm(positions=[0.0] * 6),
+        "lgrip": FakeDoCommandGripper(position=100.0),
+        "rgrip": FakeDoCommandGripper(position=100.0),
+    }
+
+
+async def test_joints_limbs_run_both_arms_and_grippers():
+    deps = _jl_deps()
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: len(deps["la"].moves) >= 3 and len(deps["ra"].moves) >= 3, "both arms moving")
+    status = await svc.do_command({"command": "status"})
+    assert svc._safety is svc._limbs._safety  # status.clamp_counts reads the layer that counts
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert deps["lgrip"].position == pytest.approx(100.0) and deps["rgrip"].position == pytest.approx(100.0)
+    assert deps["la"].stopped and deps["ra"].stopped
+
+
+async def test_joints_limbs_refuse_wrong_policy_width():
+    deps = _jl_deps(action_dim=13, state_names=None)
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "14" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_state_names_in_the_wrong_order():
+    deps = _jl_deps(state_names=_JL_NAMES[7:] + _JL_NAMES[:7])
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "laid out" in status["last_error"] and "'la'" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_move_failure_stops_both_arms():
+    deps = _jl_deps()
+    deps["ra"].fail_next_move = True
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert status["last_error"]
+    assert deps["la"].stopped >= 1 and deps["ra"].stopped >= 1
+
+
+# ---------------------------------------------------------------------------
 # Wiring inferred from the policy's specs
 # ---------------------------------------------------------------------------
 

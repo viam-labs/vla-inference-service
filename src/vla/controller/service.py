@@ -85,6 +85,7 @@ from .config import (
     DELTA_EE_ACTION_DIM,
     DELTA_EE_STATE_DIM,
     EE_POSE,
+    JOINTS,
     POSE_DIM,
     ControllerConfig,
     check_joint_limits_len,
@@ -92,6 +93,7 @@ from .config import (
 from .ee_pose import Limbs
 from .gripper import GripperAdapter, GripperWriter, NoGripper, make_gripper_adapter
 from .inference_loop import InferenceLoop
+from .joint_limbs import JointLimbs
 from .observation import ObservationBuilder, pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_rotation
 from .reference_buffer import ReferenceBuffer
@@ -234,7 +236,7 @@ class VLAController(Generic, EasyResource):
         self._buffer: ReferenceBuffer | None = None
         self._inference: InferenceLoop | None = None
         self._stop_task: asyncio.Task | None = None
-        self._limbs: Limbs | None = None
+        self._limbs: Limbs | JointLimbs | None = None
         # (sample_t, value) for the gripper channel, written once the arm
         # reaches that row's time; see _write_gripper.
         self._gripper_queue: deque[tuple[float, float]] = deque()
@@ -588,6 +590,9 @@ class VLAController(Generic, EasyResource):
         """
         if self._cfg.action_space == EE_POSE:
             return POSE_DIM * len(self._cfg.limbs)
+        if self._cfg.limbs and self._cfg.action_space == JOINTS:
+            # interleaved grips are 0-1 and interpolate with the joints
+            return int(specs["action_dim"])
         if self._cfg.action_space == DELTA_EE:
             return DELTA_EE_ACTION_DIM
         return int(specs["action_dim"]) - (1 if gripper.in_state else 0)
@@ -616,7 +621,25 @@ class VLAController(Generic, EasyResource):
         # under stream max_vel_degs_per_sec would cap motion at a third of itself.
         ticks_ahead = self._sample_lead_s() * self._cfg.fps
         s = dataclasses.replace(s, max_joint_delta_degs=s.max_joint_delta_degs * ticks_ahead)
-        return SafetyLayer(s, gripper_in_degrees=not gripper.has_normalized_tail)
+        return SafetyLayer(s, gripper_in_degrees=not gripper.has_normalized_tail and not self._cfg.limbs)
+
+    def _check_joint_limbs(self, specs: dict[str, Any], limbs: JointLimbs) -> None:
+        width = limbs.width
+        action_dim, state_dim = int(specs["action_dim"]), specs.get("state_dim")
+        if action_dim != width or state_dim is None or int(state_dim) != width:
+            raise RuntimeError(
+                f"joints limbs need a policy whose state and action are {width} dimensions "
+                f"({' + '.join(f'{n}+1' for n in limbs.joint_counts)}); the policy declares "
+                f"action_dim={action_dim}, state_dim={state_dim!r}"
+            )
+        names = specs.get("state_names")
+        if names:
+            got = [str(n).split(".", 1)[0] for n in names]
+            if got != limbs.components:
+                raise RuntimeError(
+                    f"the checkpoint's state is laid out as {got}, but the limbs give {limbs.components}: "
+                    "order limbs as the arms were passed to training (--arms), each gripper with its arm"
+                )
 
     def _check_action_dim(self, specs: dict[str, Any], gripper: GripperAdapter) -> None:
         cfg = self._cfg
@@ -797,7 +820,7 @@ class VLAController(Generic, EasyResource):
             changes["cameras"] = resolve_cameras(
                 list(specs["image_feature_keys"]), list(cfg.cameras)
             )
-        if cfg.action_space not in (DELTA_EE, EE_POSE) and not cfg.state_joint_indices:
+        if cfg.action_space not in (DELTA_EE, EE_POSE) and not cfg.limbs and not cfg.state_joint_indices:
             indices = resolve_state_indices(
                 specs.get("state_names"),
                 arm=cfg.arm,
@@ -819,6 +842,7 @@ class VLAController(Generic, EasyResource):
             self._specs = dict(specs)
 
             ee_pose = cfg.action_space == EE_POSE
+            joint_limbs = cfg.action_space == JOINTS and bool(cfg.limbs)
             arm = None
             if ee_pose:
                 gripper = NoGripper()
@@ -845,6 +869,34 @@ class VLAController(Generic, EasyResource):
                 except Exception as exc:
                     self._limbs = None  # nothing was started; there is nothing to stop
                     raise RuntimeError(f'action_space="ee-pose" could not read the limbs: {exc}') from exc
+                for adapter in adapters:
+                    await self._preflight_gripper(adapter)
+            elif joint_limbs:
+                gripper = NoGripper()
+                self._gripper_writer = None
+                cfg = self._cfg = self._resolve_wiring(self._parsed_cfg, specs, gripper)
+                image_sizes = self._image_sizes(specs)
+                # JointLimbs counts clamps on this one layer: status.clamp_counts reads it.
+                self._safety = self._build_safety(gripper)
+                adapters = [make_gripper_adapter(l.gripper, self._deps) for l in cfg.limbs]
+                limbs = self._limbs = JointLimbs(
+                    cfg.limbs,
+                    arms={l.arm: self._resource(l.arm) for l in cfg.limbs},
+                    grippers=adapters,
+                    safety=self._safety,
+                    rpc_timeout_s=cfg.rpc_timeout_s,
+                    arm_move_extra=cfg.arm_move_extra,
+                )
+                try:
+                    await limbs.read_state()  # refuse before motion if an arm or grip cannot be read
+                except Exception as exc:
+                    self._limbs = None  # nothing was started; there is nothing to stop
+                    raise RuntimeError(f"joints limbs could not read the arms: {exc}") from exc
+                try:
+                    self._check_joint_limbs(specs, limbs)
+                except Exception:
+                    self._limbs = None
+                    raise
                 for adapter in adapters:
                     await self._preflight_gripper(adapter)
             else:
@@ -904,9 +956,9 @@ class VLAController(Generic, EasyResource):
                 stale_frame_warn_s=cfg.stale_frame_warn_s,
                 n_obs_steps=n_obs,
                 fps=cfg.fps,
-                state_reader=self._limbs.read_state if ee_pose else None,
+                state_reader=self._limbs.read_state if self._limbs is not None else None,
             )
-            if not ee_pose:
+            if not ee_pose and not joint_limbs:
                 self._safety = self._build_safety(gripper)
             self._buffer = ReferenceBuffer(
                 cfg.fps,
@@ -1013,8 +1065,7 @@ class VLAController(Generic, EasyResource):
         self, inference: InferenceLoop, buffer: ReferenceBuffer, gripper: GripperAdapter
     ) -> None:
         cfg = self._cfg
-        ee_pose = cfg.action_space == EE_POSE
-        arm = None if ee_pose else self._resource(cfg.arm)
+        arm = None if cfg.limbs else self._resource(cfg.arm)
         schedule = self._schedule = TickSchedule(
             1.0 / cfg.fps, self._clock, catch_up=cfg.arm_write == "stream"
         )
@@ -1092,7 +1143,7 @@ class VLAController(Generic, EasyResource):
                 continue
 
             try:
-                if ee_pose:
+                if self._limbs is not None:
                     nominal_t, send_t = schedule.nominal(), self._clock()
                     clamped = await self._limbs.command(action, first=first)
                     first = False
