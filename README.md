@@ -394,7 +394,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, optional `joint_limits_degs` (one `[min, max]` per arm joint, degrees), no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -476,6 +476,13 @@ its grip (normalized closure, `0` = open): `[left joints..., left grip, right jo
 arms give 14 columns. The joint count per arm is read from the arm at start. Every arm is checked and clamped
 against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
 arms and grippers are written each tick.
+
+Each limb may carry its own `joint_limits_degs`: one `[min, max]` pair (degrees) per joint of that arm, grip excluded
+(for example `"joint_limits_degs": [[-170, 170], [-120, 120], ...]` on a limb). Every tick that arm's joints are
+clamped into them, counted under `clamp_counts.limit`. Start is refused before any motion if a limb's list is not as
+long as its arm's joint count, or if the arm starts outside its limits (the clamp would otherwise jump it back in
+one tick, past `max_joint_delta_degs`). The top-level `safety.joint_limits_degs` is refused with `limbs` (it is indexed by one
+arm's vector), and `limbs[].joint_limits_degs` is refused under `ee-pose`.
 
 `arm_write: "stream"` streams joints as it does for one arm (grips are written when the tick is commanded, as
 under `ee-pose`, not held until the arm reaches that row): each arm gets its own trajectory stream over

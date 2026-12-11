@@ -625,6 +625,7 @@ class VLAController(Generic, EasyResource):
         return SafetyLayer(s, gripper_in_degrees=not gripper.has_normalized_tail and not self._cfg.limbs)
 
     def _check_joint_limbs(self, specs: dict[str, Any], limbs: JointLimbs) -> None:
+        limbs.check_limits()
         width = limbs.width
         action_dim, state_dim = int(specs["action_dim"]), specs.get("state_dim")
         if action_dim != width or state_dim is None or int(state_dim) != width:

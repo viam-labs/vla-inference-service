@@ -1186,7 +1186,7 @@ def test_joints_limbs_dependencies_and_rpc_timeout():
         ({"state_joint_indices": [0]}, "state_joint_indices"),
         ({"state_units": "radians"}, "state_units"),
         ({"action_units": "radians"}, "action_units"),
-        ({"safety": {"joint_limits_degs": [[-1, 1]]}}, "joint_limits_degs"),
+        ({"safety": {"joint_limits_degs": [[-1, 1]]}}, r"limbs\[\]\.joint_limits_degs"),
         ({"motion": "builtin"}, "motion"),
     ],
 )
@@ -1278,3 +1278,34 @@ def test_check_joint_limits_len_counts_an_arm_joint_gripper():
     check_joint_limits_len([[-90, 90]] * 6, 5, "arm_joint")  # 5 joints + 1 degree gripper
     with pytest.raises(ConfigError, match="expected 5"):
         check_joint_limits_len([[-90, 90]] * 6, 5, "none")
+
+
+def test_joints_limbs_parse_per_limb_joint_limits():
+    raw = _jl()
+    raw["limbs"][0]["joint_limits_degs"] = [[-90, 90]] * 6
+    cfg = ControllerConfig.parse(raw)
+    assert cfg.limbs[0].joint_limits_degs == [(-90.0, 90.0)] * 6
+    assert cfg.limbs[1].joint_limits_degs is None
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ("x", r"limbs\[1\]\.joint_limits_degs must be a list"),
+        ([[1]], r"limbs\[1\]\.joint_limits_degs\[0\] must be \[min, max\]"),
+        ([[5, -5]], r"limbs\[1\]\.joint_limits_degs\[0\]: min"),
+        ([["a", 1]], r"limbs\[1\]\.joint_limits_degs\[0\]\[0\]"),
+    ],
+)
+def test_joints_limbs_reject_bad_limb_limits(bad, match):
+    raw = _jl()
+    raw["limbs"][1]["joint_limits_degs"] = bad
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(raw)
+
+
+def test_ee_pose_limbs_reject_joint_limits():
+    raw = _ee()
+    raw["limbs"][0]["joint_limits_degs"] = [[-1, 1]]
+    with pytest.raises(ConfigError, match=r"limbs\[0\]\.joint_limits_degs.*joints"):
+        ControllerConfig.parse(raw)

@@ -6,6 +6,8 @@ Row layout, state and action alike, limbs in config order:
 
 the converter's multi-arm joints layout. Joints are degrees; each grip is normalized closure, 0 = open.
 
+Each limb's `joint_limits_degs` (optional, one pair per arm joint, never the grip) is passed to that call, so its
+clamps are counted under "limit" like single-arm's.
 Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
@@ -58,6 +60,7 @@ class JointLimbs:
         self._rpc_s = rpc_timeout_s
         self._extra = dict(arm_move_extra)
         self._joints: list[int] | None = None  # joints per arm, from the first read
+        self._pos: list[list[float]] = []  # each arm's joints from the latest read
         self._sent: np.ndarray | None = None
         self._measured: np.ndarray | None = None
         self._stream_cfg = dict(stream) if stream is not None else None
@@ -101,7 +104,26 @@ class JointLimbs:
         grips = asyncio.gather(*(_bounded(g.read(), self._rpc_s, "gripper read") for g in self._grippers))
         joints, grips = await asyncio.gather(joints, grips)
         self._joints = [len(j.values) for j in joints]
+        self._pos = [list(j.values) for j in joints]
         return [np.array([*j.values, g], dtype=np.float64) for j, g in zip(joints, grips)]
+
+    def check_limits(self) -> None:
+        """After read_state, refuse a limb whose joint_limits_degs has the wrong length or that starts outside them.
+
+        An arm outside its limits would be snapped back in one tick, past max_joint_delta_degs."""
+        for limb, n, pos in zip(self._limbs, self.joint_counts, self._pos):
+            lims = limb.joint_limits_degs
+            if lims is None:
+                continue
+            if len(lims) != n:
+                raise RuntimeError(
+                    f'limb "{limb.name}" joint_limits_degs has {len(lims)} entries, but '
+                    f"arm {limb.arm} has {n} joints: one [min, max] per joint, the grip excluded")
+            for i, ((lo, hi), v) in enumerate(zip(lims, pos)):
+                if not lo <= v <= hi:
+                    raise RuntimeError(
+                        f'limb "{limb.name}" joint {i} measures {v:.2f} deg, outside its joint_limits_degs '
+                        f"[{lo}, {hi}]: move the arm inside the limits before starting")
 
     async def read_state(self) -> np.ndarray:
         return np.concatenate(await self._read())
@@ -130,12 +152,12 @@ class JointLimbs:
         counts = self._safety.clamp_counts
         before = sum(counts.values())
         safe, start = [], 0
-        for cur in current:
+        for limb, cur in zip(self._limbs, current):
             seg = row[start:start + len(cur)]
             start += len(cur)
             if first:
                 self._safety.check_start(seg, cur)
-            safe.append(self._safety.apply(seg, cur))
+            safe.append(self._safety.apply(seg, cur, limb.joint_limits_degs))
         clamped = sum(counts.values()) != before
         self._sent = np.concatenate(safe)
         if self._streams:

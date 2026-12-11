@@ -3300,6 +3300,39 @@ async def test_joints_limbs_trace_records_the_measured_state():
     assert trace["measured"][0] == pytest.approx([10.0] * 6 + [0.0] + [20.0] * 6 + [0.0])
 
 
+async def test_joints_limbs_refuse_limits_not_matching_the_arm_before_moving():
+    deps = _jl_deps()
+    cfg = _jl_config(limbs=[
+        {"name": "left", "arm": "la",
+         "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+        {"name": "right", "arm": "ra", "joint_limits_degs": [[-90, 90]] * 5,  # the arm has 6 joints
+         "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+    ])
+    svc = _svc(cfg, deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert 'limb "right"' in status["last_error"] and "joint_limits_degs" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_an_arm_that_starts_outside_its_limits():
+    deps = _jl_deps()
+    deps["la"] = FakeArm(positions=[0.0, 0.0, 0.0, 0.0, 0.0, 100.0])
+    cfg = _jl_config(arm_write="stream", limbs=[
+        {"name": "left", "arm": "la", "joint_limits_degs": [[-90, 90]] * 6,
+         "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+        {"name": "right", "arm": "ra",
+         "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+    ])
+    svc = _svc(cfg, deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert 'limb "left"' in status["last_error"] and "joint 5" in status["last_error"]
+    assert "100" in status["last_error"] and "90" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+    assert not deps["la"].stream_points and not deps["ra"].stream_points
+
+
 async def test_joints_limbs_refuse_wrong_policy_width():
     deps = _jl_deps(action_dim=13, state_names=None)
     svc = _svc(_jl_config(), deps)
