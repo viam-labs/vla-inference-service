@@ -620,6 +620,11 @@ def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, 
         values = [getattr(lb, key) for lb in limbs]
         if len(set(values)) != len(values):
             raise ConfigError(f"limbs[].{key} must be unique, got {values}")
+    grippers = [lb.gripper["name"] for lb in limbs]
+    if len(set(grippers)) != len(grippers):
+        raise ConfigError(f"limbs[].gripper.name must be unique: one gripper per limb, got {grippers}")
+    if clash := set(grippers) & {lb.arm for lb in limbs}:
+        raise ConfigError(f"limbs[].gripper.name must not name an arm, got {sorted(clash)}")
     return tuple(limbs)
 
 

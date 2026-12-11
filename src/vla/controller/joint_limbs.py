@@ -9,8 +9,11 @@ the converter's multi-arm joints layout. Joints are degrees; each grip is normal
 Each limb's slice is checked and clamped by one shared `SafetyLayer` (gripper_in_degrees=False: it treats a
 slice's last channel as the grip), against that arm's measured joints, exactly as single-arm joints mode does;
 sharing it keeps status.clamp_counts whole. Writes go out to every arm at once; any failure raises, and the
-service's stop path stops every arm. Under arm_write="stream" each arm gets its own `ArmStream`, opened by
-`start()` and half-closed by `stop()` before the arms are stopped; a stream fault raises on the next command. A read that hangs past rpc_timeout_s also stops the run: unlike
+service's stop path stops every arm.
+Under arm_write="stream" each arm gets its own `ArmStream`, opened by
+`start()` and half-closed by `stop()` before the arms are stopped; a stream fault raises on the next command.
+Grips are written when a row is commanded (as ee_pose.Limbs does), not queued until the arm reaches that row's
+time as single-arm joints does, so under stream they land about one lead early. A read that hangs past rpc_timeout_s also stops the run: unlike
 single-arm joints, there is no starvation_grace_ticks tolerance (as under ee-pose).
 
 `command` returns whether anything was clamped; that counts grip clips too (like ee_pose.Limbs), where
@@ -156,14 +159,8 @@ class JointLimbs:
         for writer in self._writers:
             writer.drop()
         streams, self._streams = self._streams, []
-        for stream in streams:
-            try:
-                await stream.close()
-            except Exception:  # noqa: BLE001 - stopping must not raise
-                pass
-            self._points_closed += stream.points_sent
-        for arm in self._arms.values():
-            try:
-                await _bounded(arm.stop(), self._rpc_s, "arm.stop")
-            except Exception:  # noqa: BLE001 - stopping must not raise
-                pass
+        # Together, so one driver slow to end its trajectory does not leave the other arm running meanwhile.
+        await asyncio.gather(*(s.close() for s in streams), return_exceptions=True)  # stopping must not raise
+        self._points_closed += sum(s.points_sent for s in streams)
+        await asyncio.gather(*(_bounded(arm.stop(), self._rpc_s, "arm.stop") for arm in self._arms.values()),
+                             return_exceptions=True)

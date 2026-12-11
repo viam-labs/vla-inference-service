@@ -29,12 +29,15 @@ async def _acquire_lock_async(self):
     pool thread. viam-sdk (0.85-0.86) leaks it when the waiting call is cancelled --
     the thread still acquires, nobody releases -- so one arm move that times out
     while a heartbeat holds the lock wedges every later arm call. Release it once
-    the abandoned acquire lands."""
-    acquired = asyncio.get_running_loop().run_in_executor(self._pool, self._lock.acquire)
+    the abandoned acquire lands, from the pool thread: reset() blocks the loop
+    thread on this lock, so a release queued on the loop could deadlock.
+    Mirrors viamrobotics/viam-python-sdk#1328."""
+    acquired = self._pool.submit(self._lock.acquire)
     try:
-        await asyncio.shield(acquired)
+        await asyncio.wrap_future(acquired)
     except asyncio.CancelledError:
-        acquired.add_done_callback(lambda _: self._lock.release())
+        # a cancel drops an acquire that has not started; a running one is released when it lands
+        acquired.add_done_callback(lambda f: f.cancelled() or self._lock.release())
         raise
     try:
         yield

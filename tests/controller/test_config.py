@@ -1161,6 +1161,17 @@ def test_joints_limbs_accept_stream():
     assert cfg.arm_write == "stream" and cfg.stream_interp == "cubic"
 
 
+def test_limbs_refuse_shared_gripper_or_gripper_named_like_an_arm():
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["gripper"]["name"]}
+    with pytest.raises(ConfigError, match="gripper.name must be unique"):
+        ControllerConfig.parse(raw)
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["arm"]}
+    with pytest.raises(ConfigError, match="gripper.name"):
+        ControllerConfig.parse(raw)
+
+
 def test_joints_limbs_dependencies_and_rpc_timeout():
     cfg = ControllerConfig.parse(_jl())
     assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}

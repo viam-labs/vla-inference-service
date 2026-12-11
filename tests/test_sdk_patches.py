@@ -13,7 +13,7 @@ def test_session_lock_is_released_when_a_waiting_call_is_cancelled():
     async def scenario():
         sc = SessionsClient(Channel("127.0.0.1", 1), "127.0.0.1:1", None)
         sc._lock.acquire()  # a heartbeat tick slow to return
-        threading.Timer(0.3, sc._lock.release).start()
+        threading.Timer(0.2, sc._lock.release).start()
 
         async def call():  # every safety-monitored RPC does this first
             async with sc._acquire_lock_async():
@@ -21,9 +21,13 @@ def test_session_lock_is_released_when_a_waiting_call_is_cancelled():
 
         try:
             await asyncio.wait_for(call(), 0.1)  # the controller's per-RPC bound
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
-        await asyncio.sleep(0.6)
-        return sc._lock.locked()
+        # Block the loop thread on the lock, as SessionsClient.reset() does: the leaked
+        # acquire must be released without the loop's help, or this deadlocks.
+        got = sc._lock.acquire(timeout=2)
+        if got:
+            sc._lock.release()
+        return got
 
-    assert asyncio.run(scenario()) is False
+    assert asyncio.run(scenario()) is True

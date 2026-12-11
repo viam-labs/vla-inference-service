@@ -102,8 +102,29 @@ async def test_streamed_command_raises_a_stream_fault():
     arms["ra"].fail_stream_after_points = 1
     await limbs.start()
     await limbs.command(np.array([0.0] * 6 + [0.0] + [10.0] * 6 + [1.0]), first=False, nominal=lambda: 0.0)
-    await asyncio.sleep(0.05)
+    for _ in range(100):  # until the fault lands
+        if limbs._streams[1]._fault is not None:
+            break
+        await asyncio.sleep(0.01)
     with pytest.raises(GRPCError, match="arm fault"):
         await limbs.command(np.array([0.0] * 6 + [0.0] + [10.0] * 6 + [1.0]), first=False, nominal=lambda: 0.1)
     await limbs.stop()
+    assert arms["la"].stopped and arms["ra"].stopped
+
+
+async def test_stop_closes_every_stream_before_any_arm_waits_on_another():
+    limbs, arms, _, _ = _limbs(stream=_STREAM)
+    await limbs.read_state()
+    await limbs.start()
+    order = []
+    for name, stream in zip(("la", "ra"), limbs._streams):
+        async def close(name=name):
+            order.append(f"close {name}")
+            await asyncio.sleep(0.2)  # a driver slow to finish its motion-stop wait
+            order.append(f"closed {name}")
+        stream.close = close
+    t0 = asyncio.get_running_loop().time()
+    await limbs.stop()
+    assert asyncio.get_running_loop().time() - t0 < 0.35  # closed together, not one after the other
+    assert order[:2] == ["close la", "close ra"]
     assert arms["la"].stopped and arms["ra"].stopped

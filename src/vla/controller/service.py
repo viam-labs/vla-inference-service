@@ -641,6 +641,11 @@ class VLAController(Generic, EasyResource):
                     f"the checkpoint's state is laid out as {got}, but the limbs give {limbs.components}: "
                     "order limbs as the arms were passed to training (--arms), each gripper with its arm"
                 )
+        else:
+            LOGGER.warning(
+                "the checkpoint declares no state_names, so the limb order cannot be checked: "
+                "limbs must be in the order the arms were passed to training (--arms)"
+            )
 
     def _check_action_dim(self, specs: dict[str, Any], gripper: GripperAdapter) -> None:
         cfg = self._cfg

@@ -477,7 +477,8 @@ arms give 14 columns. The joint count per arm is read from the arm at start. Eve
 against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
 arms and grippers are written each tick.
 
-`arm_write: "stream"` works here as it does for one arm: each arm gets its own trajectory stream over
+`arm_write: "stream"` streams joints as it does for one arm (grips are written when the tick is commanded, as
+under `ee-pose`, not held until the arm reaches that row): each arm gets its own trajectory stream over
 `move_through_joint_positions_streamed`, every stream is half-closed before the arms are stopped, and
 `status.stream_points_sent` counts across all of them. Use it when a driver's `move_to_joint_positions` waits for
 the arm to settle, as Viam drivers do, so writes would otherwise eat the tick.
@@ -487,7 +488,8 @@ Start is refused before any motion when:
 - an arm or gripper cannot be read;
 - the policy's `state_dim` or `action_dim` is not the width the arms give;
 - the checkpoint's `state_names` (from `meta/info.json`, as `component.joint_n` / `component.position`) do not
-  name the same components, in the same order, as the limbs. Order `limbs` as the arms were passed to training
+  name the same components, in the same order, as the limbs. A checkpoint without `state_names` skips this check
+  (with a warning), so swapped limbs of equal width would drive the wrong arms. Order `limbs` as the arms were passed to training
   (`--arms`), each gripper with its arm.
 
 `smooth_rows` defaults to 0 here and a non-zero value is refused: smoothing would overshoot the interleaved grip
