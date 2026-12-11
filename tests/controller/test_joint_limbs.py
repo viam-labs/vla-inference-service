@@ -139,3 +139,13 @@ async def test_limb_joint_limits_clamp_that_arm_only_and_count():
     assert list(arms["ra"].moves[-1].values) == [13.0] * 6  # no limits on the right arm
     assert safety.clamp_counts["limit"] == 2
     assert grips["lg"].position == pytest.approx(0.0)  # grip 1.0 = closed, never limited
+
+
+async def test_limb_joint_limits_hold_under_stream():
+    limbs, arms, _, _ = _limbs(stream=_STREAM, left_limits=[(-1.0, 1.0)] * 6)
+    await limbs.start()
+    await limbs.read_state()
+    await limbs.command(np.array([3.0] * 6 + [0.0] + [10.0] * 6 + [1.0]), first=False)
+    await limbs.stop()
+    assert arms["la"].stream_points
+    assert all(max(p.positions) <= 1.0 for p in arms["la"].stream_points)
