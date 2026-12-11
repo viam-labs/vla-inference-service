@@ -3278,7 +3278,8 @@ async def test_joints_limbs_trace_records_the_measured_state():
     deps = _offset_deps((1.0, 2.0))
     svc = _svc(_jl_config(), deps)
     await svc.do_command({"command": "start", "task": "t"})
-    await _wait_until(lambda: deps["la"].moves, "a move")
+    # a tick's trace row lands after its moves: a second move means the first row is in
+    await _wait_until(lambda: len(deps["la"].moves) >= 2, "two moves")
     await svc.do_command({"command": "stop"})
     trace = await svc.do_command({"command": "trace"})
     assert trace["measured"][0] == pytest.approx([10.0] * 6 + [0.0] + [20.0] * 6 + [0.0])
