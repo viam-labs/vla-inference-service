@@ -394,7 +394,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose world pose is read and commanded), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -1002,7 +1002,7 @@ asked for.
 ### `action_space: "ee-pose"`
 
 `"ee-pose"` runs a checkpoint that observes and emits **absolute end-effector poses** for
-one or more limbs, in the world frame. State and action rows have the same layout, with `L`
+one or more limbs, each in its `reference_frame` (default `world`). State and action rows have the same layout, with `L`
 limbs in config order:
 
 | | dims | layout |
@@ -1012,9 +1012,13 @@ limbs in config order:
 
 So the policy's state and action are both `10 * L` dimensions; a policy that declares anything
 else is refused before any motion. Poses are read with the motion service's
-`get_pose(frame, "world")`; poses are streamed with its `teleop_start` / `teleop_move` /
+`get_pose(frame, reference_frame)`; poses are streamed with its `teleop_start` / `teleop_move` /
 `teleop_stop` DoCommands (RDK 1.17+), so one pipeline plans all limbs jointly. Each limb's
 gripper is a `do_command` gripper, written alongside the pose.
+
+A lerobot-training `ee` checkpoint is in each arm's base frame, so set
+`reference_frame: "<arm>_origin"` on each limb (for example `"left-arm_origin"`); the limb's `frame`
+must sit at zero offset from the arm's end, so its pose there equals the arm's `EndPosition`.
 
 ```json
 {

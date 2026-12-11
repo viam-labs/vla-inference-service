@@ -1147,7 +1147,7 @@ class VLAController(Generic, EasyResource):
                     nominal_t, send_t = schedule.nominal(), self._clock()
                     clamped = await self._limbs.command(action, first=first)
                     first = False
-                    measured = getattr(self._limbs, "last_measured", None)  # joints limbs only
+                    measured = self._limbs.last_measured  # joints limbs only
                     self._trace.append((
                         nominal_t,
                         t,

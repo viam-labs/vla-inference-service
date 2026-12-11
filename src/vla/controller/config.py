@@ -558,6 +558,9 @@ class LimbConfig:
     arm: str
     frame: str
     gripper: dict[str, Any]
+    # ee-pose only: the frame poses are read and commanded in. Use `<arm>_origin` for a
+    # checkpoint trained on the arm's `EndPosition`.
+    reference_frame: str = "world"
 
 
 def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, ...]:
@@ -605,6 +608,9 @@ def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, 
                     "open_value": as_float(grip["open_value"], f"limbs[{i}].gripper.open_value"),
                     "closed_value": as_float(grip["closed_value"], f"limbs[{i}].gripper.closed_value"),
                 },
+                reference_frame="world"
+                if joints
+                else as_str(entry.get("reference_frame", "world"), f"limbs[{i}].reference_frame"),
             )
         )
     for key in ("name", "arm") if joints else ("name", "frame"):

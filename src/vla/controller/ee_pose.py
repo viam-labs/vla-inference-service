@@ -4,7 +4,7 @@ Row layout, state and action alike, with L limbs in config order:
 
     [limb 0: x y z r00 r01 r02 r10 r11 r12] ... [limb L-1: same] [grip 0 ... grip L-1]
 
-Each pose is the limb's `frame` component in the world frame: position in mm,
+Each pose is the limb's `frame` component in its `reference_frame` (default world): position in mm,
 then the first two ROWS of its rotation matrix (pose.py's delta-ee state
 layout). Each grip is normalized closure, 0 = open (gripper.py's convention).
 The grips go last so the reference buffer interpolates the 9L pose columns and
@@ -48,8 +48,6 @@ from .gripper import GripperAdapter, GripperWriter
 from .observation import pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_delta, state_rotation
 from .safety import CartesianSafetyLayer, SafetyError
-
-WORLD = "world"
 
 
 def pose_proto(state: np.ndarray) -> Pose:
@@ -106,12 +104,17 @@ class Limbs:
         return self._sent
 
     @property
+    def last_measured(self) -> None:
+        """Joints limbs only (their trace records the measured state)."""
+        return None
+
+    @property
     def width(self) -> int:
         return (POSE_DIM + 1) * len(self._limbs)
 
     async def _poses(self) -> list[np.ndarray]:
         pifs = await asyncio.gather(
-            *(_bounded(self._motion.get_pose(l.frame, WORLD), self._rpc_s, f"motion.get_pose({l.frame!r})")
+            *(_bounded(self._motion.get_pose(l.frame, l.reference_frame), self._rpc_s, f"motion.get_pose({l.frame!r})")
               for l in self._limbs)
         )
         return [pose_state_from_proto(p.pose) for p in pifs]
@@ -130,7 +133,7 @@ class Limbs:
             request = MoveRequest(
                 name=self._motion_name,
                 component_name=limb.frame,
-                destination=PoseInFrame(reference_frame=WORLD, pose=pose_proto(pose)),
+                destination=PoseInFrame(reference_frame=limb.reference_frame, pose=pose_proto(pose)),
             )
             await _bounded(
                 self._motion.do_command({"teleop_start": json_format.MessageToJson(request)}),
@@ -187,7 +190,7 @@ class Limbs:
                 _bounded(
                     self._motion.do_command({
                         "teleop_move": json_format.MessageToJson(
-                            PoseInFrame(reference_frame=WORLD, pose=pose_proto(pose))
+                            PoseInFrame(reference_frame=limb.reference_frame, pose=pose_proto(pose))
                         ),
                         "component_name": limb.frame,
                     }),

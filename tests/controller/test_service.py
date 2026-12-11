@@ -3244,7 +3244,7 @@ async def test_joints_limbs_far_first_target_refuses_without_moving():
     svc = _svc(_jl_config(), deps)
     await svc.do_command({"command": "start", "task": "t"})
     status = await _wait_for_state(svc, "error")
-    assert status["last_error"]
+    assert "first action is" in status["last_error"] and "max_start_delta_degs" in status["last_error"]
     assert not deps["la"].moves and not deps["ra"].moves
     assert deps["la"].stopped >= 1 and deps["ra"].stopped >= 1
 
