@@ -582,6 +582,8 @@ def _parse_limbs(raw: Any, *, action_space: str = EE_POSE) -> tuple[LimbConfig, 
         for key in ("name", "arm") if joints else ("name", "arm", "frame"):
             if not entry.get(key):
                 raise ConfigError(f"limbs[{i}].{key} is required")
+        if not joints and not entry.get("reference_frame", "world"):
+            raise ConfigError(f"limbs[{i}].reference_frame must not be empty")
         grip = entry.get("gripper")
         if not isinstance(grip, dict):
             raise ConfigError(

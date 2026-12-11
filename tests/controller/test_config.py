@@ -1088,9 +1088,10 @@ def test_ee_pose_reference_frame_defaults_to_world_and_is_kept():
     raw["limbs"][0]["reference_frame"] = "left-arm_origin"
     cfg = ControllerConfig.parse(raw)
     assert [l.reference_frame for l in cfg.limbs] == ["left-arm_origin", "world"]
-    raw["limbs"][0]["reference_frame"] = 5
-    with pytest.raises(ConfigError, match="reference_frame"):
-        ControllerConfig.parse(raw)
+    for bad in (5, ""):
+        raw["limbs"][0]["reference_frame"] = bad
+        with pytest.raises(ConfigError, match=r"limbs\[0\]\.reference_frame"):
+            ControllerConfig.parse(raw)
 
 
 def test_ee_pose_rejects_duplicate_names_and_frames():
