@@ -37,6 +37,16 @@ def test_requirement_lines_skip_comments_blank_and_continuations():
     assert er.requirement_lines(text) == ["torch==2.11.0", "numpy==2.2.6"]
 
 
+def test_requirement_lines_drop_the_cpu_local_tag():
+    # lerobot pins torchcodec to the PyTorch CPU index; the export carries no
+    # index lines, so "+cpu" is unresolvable on Linux. PyPI's wheel is the same CPU build.
+    text = "torchcodec==0.17.0+cpu ; sys_platform == 'linux'\ntorch==2.11.0+cu128 ; sys_platform == 'linux'\n"
+    assert er.requirement_lines(text) == [
+        "torchcodec==0.17.0 ; sys_platform == 'linux'",
+        "torch==2.11.0+cu128 ; sys_platform == 'linux'",
+    ]
+
+
 def test_checked_subtract_refuses_marker_mismatch():
     with pytest.raises(ValueError, match="smolvla: foo differs"):
         er.checked_subtract(["foo==1.0", "bar==2"], ["foo==1.0 ; sys_platform == 'linux'"], "smolvla")
