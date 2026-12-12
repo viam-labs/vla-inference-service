@@ -22,7 +22,7 @@ from pathlib import Path
 TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot")
 
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
-_CPU_TAG = re.compile(r"(==[^\s;+]+)\+cpu\b")
+_CPU_PIN = re.compile(r"==[^\s;]+\+cpu\b")
 
 
 def package_name(line: str) -> str:
@@ -33,10 +33,12 @@ def package_name(line: str) -> str:
 
 
 def requirement_lines(text: str) -> list[str]:
-    # "+cpu" pins come from lerobot's PyTorch CPU index (torchcodec); with no
-    # index lines they cannot resolve, and PyPI's wheel is the same CPU build.
+    # "+cpu" pins come from lerobot's PyTorch CPU index (torchcodec). The export
+    # has no index lines and the installer's UV_TORCH_BACKEND routes torchcodec
+    # to the CUDA index, which has neither +cpu nor the same version: leave it
+    # unpinned so the backend picks its build (0.11.1+cu128 beside torch 2.11).
     return [
-        _CPU_TAG.sub(r"\1", line.strip())
+        _CPU_PIN.sub("", line.strip())
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#") and not line.startswith((" ", "\t"))
     ]
