@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any, Callable, ClassVar, Mapping, Self, Sequence
 
@@ -23,6 +24,15 @@ from .lerobot_backend import LeRobotBackend
 from .resolver import resolve_checkpoint
 
 LOGGER = logging.getLogger(__name__)
+
+# One checkpoint load (+ warmup) at a time per process. transformers'
+# from_pretrained(dtype=...) flips torch's process-global default dtype for the
+# duration of the load, so a concurrent load (e.g. ACT next to a bf16 GR00T)
+# builds its model in the wrong dtype. A threading.Lock taken inside the worker
+# thread, not an asyncio.Lock around the await: a cancelled load's thread keeps
+# running, and the lock must stay held until that thread really finishes.
+# ponytail: serializes all loads; a module with several policies starts slower.
+_LOAD_LOCK = threading.Lock()
 
 
 def _require_dict(value: Any, field_name: str) -> dict[str, Any]:
@@ -139,18 +149,32 @@ class VLAPolicy(Generic, EasyResource):
         # Awaited directly, not via to_thread: cancelling this task (reconfigure,
         # close, load_timeout_s) must reach the uv subprocess.
         await ensure_installed_for_checkpoint(checkpoint)
-        rtc = cfg.rtc if cfg.rtc.enabled else None
-        await asyncio.to_thread(
-            backend.load,
-            checkpoint,
-            device=cfg.device,
-            dtype=cfg.dtype,
-            rtc=rtc,
-            unused_image_features=frozenset(cfg.unused_image_features),
-            num_steps=cfg.num_steps,
-        )
-        for _ in range(cfg.warmup_inferences):
-            await asyncio.to_thread(self._warmup_once, backend)
+        # Set once this task stops waiting (cancel, close, load_timeout_s), so a
+        # thread still queued on _LOAD_LOCK skips a load nobody will use.
+        abandoned = threading.Event()
+        try:
+            await asyncio.to_thread(self._load_and_warmup, backend, checkpoint, cfg, abandoned)
+        finally:
+            abandoned.set()
+
+    def _load_and_warmup(
+        self, backend: Any, checkpoint: Any, cfg: PolicyConfig, abandoned: threading.Event
+    ) -> None:
+        with _LOAD_LOCK:
+            if abandoned.is_set():
+                return
+            backend.load(
+                checkpoint,
+                device=cfg.device,
+                dtype=cfg.dtype,
+                rtc=cfg.rtc if cfg.rtc.enabled else None,
+                unused_image_features=frozenset(cfg.unused_image_features),
+                num_steps=cfg.num_steps,
+            )
+            for _ in range(cfg.warmup_inferences):
+                if abandoned.is_set():
+                    return
+                self._warmup_once(backend)
 
     def _warmup_once(self, backend: Any) -> None:
         """Run one throwaway inference so the first real call is not an outlier.
