@@ -22,7 +22,7 @@ def _req_dir(tmp_path: Path) -> Path:
         "lerobot @ git+https://github.com/huggingface/lerobot@abc\n"
         "einops==0.8.1\n"
     )
-    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot"):
+    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot", "xvla"):
         (d / f"{stem}.txt").write_text(f"{stem}-dep==1.0\n")
     return d
 
@@ -39,6 +39,7 @@ def _req_dir(tmp_path: Path) -> Path:
         ("cosmos3_edge", "cosmos3.txt"),
         ("cosmos3_nano", "cosmos3.txt"),
         ("groot", "groot.txt"),
+        ("xvla", "xvla.txt"),
     ],
 )
 def test_type_maps_to_base_and_its_extra(tmp_path, policy_type, extra):
