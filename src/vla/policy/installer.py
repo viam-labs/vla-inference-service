@@ -43,6 +43,7 @@ TYPE_FILES: dict[str, str | None] = {
     "pi05": "pi.txt",
     "cosmos3_edge": "cosmos3.txt",
     "cosmos3_nano": "cosmos3.txt",
+    "groot": "groot.txt",
     "act": None,
     "tdmpc": None,
     "vqbet": None,

@@ -19,7 +19,7 @@ from pathlib import Path
 
 # Must match the extras in pyproject.toml and the file names in
 # vla/policy/installer.py's TYPE_FILES.
-TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3")
+TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot")
 
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 

@@ -37,11 +37,12 @@ evo1 = ["lerobot[evo1] @ git+https://github.com/huggingface/lerobot@02655292cdad
 diffusion = ["lerobot[diffusion] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 pi = ["lerobot[pi] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 cosmos3 = ["lerobot[cosmos3] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
+groot = ["lerobot[groot] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 # Everything, for development, CI and the differential tests.
 lerobot = [
     "torch",
     "torchvision",
-    "lerobot[smolvla,evo1,diffusion,pi,cosmos3] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee",
+    "lerobot[smolvla,evo1,diffusion,pi,cosmos3,groot] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee",
 ]
 
 [dependency-groups]
