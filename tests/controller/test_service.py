@@ -19,6 +19,7 @@ has no enforcement path on this SDK.
 from __future__ import annotations
 
 import asyncio
+import time
 import dataclasses
 import logging
 import math
@@ -1512,6 +1513,33 @@ async def test_tick_overrun_warns_instead_of_silently_drifting(caplog):
         await svc.do_command({"command": "stop"})
     warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
     assert any("overran" in m for m in warnings), warnings
+
+
+async def test_a_frozen_process_stops_the_run_instead_of_resuming():
+    # SIGSTOP on the module: nothing in the process runs, so no RPC timeout can
+    # fire; on resume the pending read returns at once. Blocking the event loop
+    # with time.sleep inside a read reproduces that.
+    class FreezingArm(FakeArm):
+        reads = 0
+
+        async def get_joint_positions(self, **kwargs):
+            self.reads += 1
+            if self.reads == 5:
+                time.sleep(0.5)  # noqa: ASYNC251 - freezes the loop on purpose
+            return await super().get_joint_positions(**kwargs)
+
+    arm = FreezingArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(
+            rpc_timeout_s=0.1,
+            safety={"max_start_delta_degs": 1000.0, "stop_on_error": False},
+        ),
+        deps=_deps(policy=FakePolicyClient(action_value=0.01), arm=arm),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "late" in status["last_error"]
+    assert arm.stopped >= 1
 
 
 # ---------------------------------------------------------------------------
