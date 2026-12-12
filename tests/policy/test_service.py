@@ -1161,3 +1161,51 @@ async def test_close_during_install_cancels_it(tmp_path, monkeypatch):
     await asyncio.wait_for(started.wait(), 5)
     await svc.close()
     assert cancelled.is_set()
+
+
+async def test_each_policy_runs_backend_work_on_its_own_thread(tmp_path):
+    """Load, warmup and every predict_chunk run on one thread per service.
+
+    torch keeps per-thread GPU state (cuDNN/cuBLAS handles); the first forward
+    pass on a fresh thread costs ~1 s extra. A shared pool hands each call an
+    arbitrary thread, so real inferences paid that cost at random.
+    """
+    _make_checkpoint(tmp_path)
+
+    def make_backend(threads):
+        class ThreadRecordingBackend(FakePolicyBackend):
+            def load(self, *a, **k):
+                threads.append(("load", threading.get_ident()))
+                super().load(*a, **k)
+
+            def predict_chunk(self, *a, **k):
+                threads.append(("predict", threading.get_ident()))
+                return super().predict_chunk(*a, **k)
+
+        return lambda: ThreadRecordingBackend(action_dim=6, n_action_steps=5, camera_keys=cams)
+
+    cams = ("observation.images.top", "observation.images.wrist")
+    per_service, svcs = [], []
+    for name in ("a", "b"):
+        threads: list = []
+        svc = VLAPolicy(name)
+        svc._backend_factory = make_backend(threads)
+        svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+        await svc.await_ready()
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        for _ in range(4):
+            await svc.do_command({
+                "command": "infer",
+                "images": {c: encode_image(img) for c in cams},
+                "state": encode_vector(np.zeros(6, dtype=np.float32)),
+            })
+        svcs.append(svc)
+        kinds = [k for k, _ in threads]
+        assert kinds[0] == "load" and kinds.count("predict") == 2 + 4  # 2 warmups
+        assert len({t for _, t in threads}) == 1, threads
+        per_service.append(threads[0][1])
+
+    # Both still open: a closed service's thread exits and its ident can be reused.
+    assert per_service[0] != per_service[1]
+    for svc in svcs:
+        await svc.close()

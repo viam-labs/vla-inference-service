@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import time
@@ -70,9 +71,14 @@ class VLAPolicy(Generic, EasyResource):
         self._error: str | None = None
         self._load_task: asyncio.Task | None = None
         self._closed = False
-        # One predict_chunk at a time. asyncio.to_thread uses the default pool, so
-        # two controllers sharing this policy would otherwise run the model
-        # concurrently on one device.
+        # All backend work (load, warmup, predict_chunk) runs on this one
+        # thread. torch keeps per-thread GPU state (cuDNN/cuBLAS handles), so
+        # the first forward pass on a thread that never ran this model costs
+        # ~1 s of extra CPU; the shared default pool would pay that at random
+        # on real inferences. Created in reconfigure, shut down in close.
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # Queues requests on the event loop rather than in the executor, so
+        # server_s - compute_s still measures the wait.
         self._infer_lock = asyncio.Lock()
 
     @classmethod
@@ -96,6 +102,10 @@ class VLAPolicy(Generic, EasyResource):
         self._state = "loading"
         self._error = None
         self._closed = False
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"vla-policy-{self.name}"
+            )
         backend = self._backend_factory()
         self._backend = backend
         if self._load_task and not self._load_task.done():
@@ -153,7 +163,9 @@ class VLAPolicy(Generic, EasyResource):
         # thread still queued on _LOAD_LOCK skips a load nobody will use.
         abandoned = threading.Event()
         try:
-            await asyncio.to_thread(self._load_and_warmup, backend, checkpoint, cfg, abandoned)
+            await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._load_and_warmup, backend, checkpoint, cfg, abandoned
+            )
         finally:
             abandoned.set()
 
@@ -225,9 +237,10 @@ class VLAPolicy(Generic, EasyResource):
         executor's threads, so an orphan can block interpreter exit until
         viam-server's SIGTERM hits.
 
-        We cannot interrupt the worker threads: resolve_checkpoint() and
-        backend.load() run inside asyncio.to_thread (the policy install
-        between them is awaited directly and IS cancelled here), which has no
+        We cannot interrupt the worker threads: resolve_checkpoint() runs in
+        asyncio.to_thread and backend.load() on this policy's executor (the
+        policy install between them is awaited directly and IS cancelled
+        here), and neither has a
         cancellation hook once the call has actually started -- cancelling
         the task here only abandons our own await on it. What we CAN do:
         stop serving requests immediately, drop the backend reference so a
@@ -265,6 +278,10 @@ class VLAPolicy(Generic, EasyResource):
                 self.name,
             )
         self._backend = None
+        if self._executor is not None:
+            # wait=False: an abandoned load still running on it must not hang close.
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
 
     async def do_command(self, command: Mapping[str, Any], *, timeout=None, **kwargs) -> Mapping[str, Any]:
         if self._closed:
@@ -292,7 +309,7 @@ class VLAPolicy(Generic, EasyResource):
         self._require_ready()
         # Captured once so this request keeps using the backend that was
         # ready when it started, even if a concurrent reconfigure() swaps
-        # self._backend out from under the asyncio.to_thread call below.
+        # self._backend out from under the executor call below.
         backend = self._backend
         specs = backend.specs
 
@@ -408,8 +425,8 @@ class VLAPolicy(Generic, EasyResource):
 
         async with self._infer_lock:
             started = time.perf_counter()
-            actions, raw = await asyncio.to_thread(
-                backend.predict_chunk, images, state, task, rtc_kwargs
+            actions, raw = await asyncio.get_running_loop().run_in_executor(
+                self._executor, backend.predict_chunk, images, state, task, rtc_kwargs
             )
             compute = time.perf_counter() - started
 
