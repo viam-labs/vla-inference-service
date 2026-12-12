@@ -159,6 +159,8 @@ def env(tmp_path, monkeypatch):
     log = tmp_path / "uv.log"
     monkeypatch.setenv("UV_LOG", str(log))
     monkeypatch.setattr(ins, "is_jetson", lambda: False)
+    # Hermetic: a test session that imported torch must not look like a stale module process.
+    monkeypatch.setattr(ins, "_STACK_MODULES", ("_vla_test_stack",), raising=False)
     return log
 
 
@@ -331,3 +333,23 @@ async def test_unwritable_marker_raises_install_error(tmp_path, env):
     (prefix / ".vla-installed-smolvla.sha256").mkdir()  # os.replace onto a directory fails
     with pytest.raises(ins.InstallError, match="installed, but could not write"):
         await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+
+
+async def test_install_into_a_process_that_already_imported_the_stack_restarts_it(tmp_path, env, monkeypatch):
+    # An earlier policy imported LeRobot; its optional imports cached the absence of
+    # deps this install adds (GR00T's dm-tree). Only a fresh process sees them.
+    d, prefix = _req_dir(tmp_path), tmp_path / "venv"
+    _fake_uv(prefix)
+    monkeypatch.setitem(sys.modules, "_vla_test_stack", object())
+    monkeypatch.setattr(ins, "_RESTART_DELAY_S", 0, raising=False)
+    exits = []
+    monkeypatch.setattr(ins.os, "_exit", exits.append)
+    with pytest.raises(ins.InstallError, match="_vla_test_stack.*restart"):
+        await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+    assert (prefix / ".vla-installed-smolvla.sha256").exists()  # the restarted process skips the install
+    await asyncio.sleep(0.01)
+    assert exits == [1]
+    # Marker matches: nothing installed, nothing stale, no restart.
+    await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+    await asyncio.sleep(0.01)
+    assert exits == [1]
