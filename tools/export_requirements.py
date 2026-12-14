@@ -23,6 +23,10 @@ TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot")
 
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _CPU_PIN = re.compile(r"==[^\s;]+\+cpu\b")
+# torchcodec builds pair with one torch minor and don't declare torch, so the
+# unpinned line is bounded to the build for the locked torch (2.11). A torch bump
+# fails test_torchcodec_bound_matches_the_locked_torch until this moves with it.
+TORCHCODEC_FOR_TORCH = ("2.11", "==0.11.*")
 
 
 def package_name(line: str) -> str:
@@ -38,10 +42,19 @@ def requirement_lines(text: str) -> list[str]:
     # to the CUDA index, which has neither +cpu nor the same version: leave it
     # unpinned so the backend picks its build (0.11.1+cu128 beside torch 2.11).
     return [
-        _CPU_PIN.sub("", line.strip())
+        _unpin_cpu(line.strip())
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#") and not line.startswith((" ", "\t"))
     ]
+
+
+def _unpin_cpu(line: str) -> str:
+    if not _CPU_PIN.search(line):
+        return line
+    line = _CPU_PIN.sub("", line)
+    if package_name(line) == "torchcodec":
+        line = re.sub(r"^torchcodec", "torchcodec" + TORCHCODEC_FOR_TORCH[1], line)
+    return line
 
 
 def subtract(lines: list[str], names: set[str]) -> list[str]:
