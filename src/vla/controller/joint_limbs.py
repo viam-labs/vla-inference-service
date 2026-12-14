@@ -50,8 +50,6 @@ class JointLimbs:
         stream: Mapping[str, Any] | None = None,
     ) -> None:
         """`stream`: ArmStream's fps, stream_hz and interp under arm_write="stream"; None writes setpoints."""
-        if len(grippers) != len(limbs):
-            raise ValueError("one gripper adapter per limb")
         self._limbs = list(limbs)
         self._arms = dict(arms)
         self._grippers = list(grippers)
@@ -82,9 +80,7 @@ class JointLimbs:
 
     @property
     def width(self) -> int:
-        if self._joints is None:
-            raise RuntimeError("read_state() first: the width comes from the arms")
-        return sum(n + 1 for n in self._joints)
+        return sum(self.joint_counts) + len(self._limbs)
 
     @property
     def components(self) -> list[str]:

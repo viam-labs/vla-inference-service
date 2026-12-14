@@ -886,7 +886,7 @@ class VLAController(Generic, EasyResource):
                 # JointLimbs counts clamps on this one layer: status.clamp_counts reads it.
                 self._safety = self._build_safety(gripper)
                 adapters = [make_gripper_adapter(l.gripper, self._deps) for l in cfg.limbs]
-                limbs = self._limbs = JointLimbs(
+                limbs = JointLimbs(
                     cfg.limbs,
                     arms={l.arm: self._resource(l.arm) for l in cfg.limbs},
                     grippers=adapters,
@@ -901,13 +901,9 @@ class VLAController(Generic, EasyResource):
                 try:
                     await limbs.read_state()  # refuse before motion if an arm or grip cannot be read
                 except Exception as exc:
-                    self._limbs = None  # nothing was started; there is nothing to stop
                     raise RuntimeError(f"joints limbs could not read the arms: {exc}") from exc
-                try:
-                    self._check_joint_limbs(specs, limbs)
-                except Exception:
-                    self._limbs = None
-                    raise
+                self._check_joint_limbs(specs, limbs)
+                self._limbs = limbs
                 for adapter in adapters:
                     await self._preflight_gripper(adapter)
             else:
@@ -1161,7 +1157,7 @@ class VLAController(Generic, EasyResource):
                     else:
                         clamped = await self._limbs.command(action, first=first)
                     first = False
-                    measured = self._limbs.last_measured  # joints limbs only
+                    measured = getattr(self._limbs, "last_measured", None)  # joints limbs only
                     self._trace.append((
                         nominal_t,
                         t,
