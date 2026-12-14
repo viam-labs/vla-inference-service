@@ -190,6 +190,82 @@ async def test_close_cancels_in_flight_load_without_waiting_for_it(tmp_path):
     release.set()  # let the orphaned thread finish so it doesn't leak into other tests
 
 
+async def test_loads_of_different_services_never_overlap(tmp_path):
+    """Load + warmup is serialized process-wide: transformers flips torch's
+    global default dtype during from_pretrained, so two services loading at
+    once (ACT next to a bf16 GR00T) would build one model in the other's dtype."""
+    _make_checkpoint(tmp_path)
+    inside = []
+    overlaps = []
+
+    class RecordingBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            inside.append(self)
+            if len(inside) > 1:
+                overlaps.append(len(inside))
+            time.sleep(0.05)
+            super().load(*a, **k)
+
+        def predict_chunk(self, *a, **k):
+            if len(inside) > 1:
+                overlaps.append(len(inside))
+            out = super().predict_chunk(*a, **k)
+            if self.call_count == 2:  # default warmup_inferences
+                inside.remove(self)
+            return out
+
+    svcs = [VLAPolicy(f"p{i}") for i in range(3)]
+    for svc in svcs:
+        svc._backend_factory = RecordingBackend
+        svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.gather(*(svc.await_ready() for svc in svcs))
+    assert overlaps == []
+
+
+async def test_inference_waits_while_another_service_loads(tmp_path):
+    """A load flips torch's global default dtype, so a ready policy's inference must not run meanwhile."""
+    ready = await _ready_service(tmp_path, action_dim=6, n_action_steps=50)
+    loading, release = threading.Event(), threading.Event()
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            loading.set()
+            release.wait(timeout=5)
+            super().load(*a, **k)
+
+    other = VLAPolicy("other")
+    other._backend_factory = SlowBackend
+    other.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.to_thread(loading.wait, 5)
+    infer = asyncio.create_task(ready.do_command({
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(np.zeros((224, 224, 3), dtype=np.uint8))},
+        "state": encode_vector(np.zeros(6, dtype=np.float32)),
+    }))
+    await asyncio.sleep(0.1)
+    assert not infer.done(), "inference ran during another service's load"
+    release.set()
+    await infer
+    await other.await_ready()
+
+
+async def test_waiting_for_another_load_does_not_count_toward_load_timeout(tmp_path):
+    _make_checkpoint(tmp_path)
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            time.sleep(0.3)
+            super().load(*a, **k)
+
+    first, second = VLAPolicy("first"), VLAPolicy("second")
+    first._backend_factory = SlowBackend
+    second._backend_factory = FakePolicyBackend
+    first.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.sleep(0.05)  # first holds the turn
+    second.reconfigure(_config({"model_path": str(tmp_path), "load_timeout_s": 0.2}), {})
+    await asyncio.gather(first.await_ready(), second.await_ready())
+
+
 async def test_close_after_ready_is_safe(tmp_path):
     svc = await _ready_service(tmp_path)
     await svc.close()  # must not raise
@@ -1129,3 +1205,66 @@ async def test_close_during_install_cancels_it(tmp_path, monkeypatch):
     await asyncio.wait_for(started.wait(), 5)
     await svc.close()
     assert cancelled.is_set()
+
+
+async def test_each_policy_runs_backend_work_on_its_own_thread(tmp_path):
+    """Load, warmup and every predict_chunk run on one thread per service.
+
+    torch keeps per-thread GPU state (cuDNN/cuBLAS handles); the first forward
+    pass on a fresh thread costs ~1 s extra. A shared pool hands each call an
+    arbitrary thread, so real inferences paid that cost at random.
+    """
+    _make_checkpoint(tmp_path)
+
+    def make_backend(threads):
+        class ThreadRecordingBackend(FakePolicyBackend):
+            def load(self, *a, **k):
+                threads.append(("load", threading.get_ident()))
+                super().load(*a, **k)
+
+            def predict_chunk(self, *a, **k):
+                threads.append(("predict", threading.get_ident()))
+                return super().predict_chunk(*a, **k)
+
+        return lambda: ThreadRecordingBackend(action_dim=6, n_action_steps=5, camera_keys=cams)
+
+    cams = ("observation.images.top", "observation.images.wrist")
+    per_service, svcs = [], []
+    for name in ("a", "b"):
+        threads: list = []
+        svc = VLAPolicy(name)
+        svc._backend_factory = make_backend(threads)
+        svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+        await svc.await_ready()
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        for _ in range(4):
+            await svc.do_command({
+                "command": "infer",
+                "images": {c: encode_image(img) for c in cams},
+                "state": encode_vector(np.zeros(6, dtype=np.float32)),
+            })
+        svcs.append(svc)
+        kinds = [k for k, _ in threads]
+        assert kinds[0] == "load" and kinds.count("predict") == 2 + 4  # 2 warmups
+        assert len({t for _, t in threads}) == 1, threads
+        per_service.append(threads[0][1])
+
+    # Both still open: a closed service's thread exits and its ident can be reused.
+    assert per_service[0] != per_service[1]
+    for svc in svcs:
+        await svc.close()
+
+
+async def test_an_infer_queued_behind_close_does_not_run_on_the_default_pool(tmp_path):
+    svc = await _ready_service(tmp_path, action_dim=6, n_action_steps=50)
+    cmd = {
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(np.zeros((224, 224, 3), dtype=np.uint8))},
+        "state": encode_vector(np.zeros(6, dtype=np.float32)),
+    }
+    async with svc._infer_lock:
+        queued = asyncio.create_task(svc.do_command(cmd))
+        await asyncio.sleep(0.05)
+        await svc.close()
+    with pytest.raises(Exception, match="closed"):
+        await queued

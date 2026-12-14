@@ -19,6 +19,7 @@ has no enforcement path on this SDK.
 from __future__ import annotations
 
 import asyncio
+import time
 import dataclasses
 import logging
 import math
@@ -1520,6 +1521,33 @@ async def test_tick_overrun_warns_instead_of_silently_drifting(caplog):
         await svc.do_command({"command": "stop"})
     warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
     assert any("overran" in m for m in warnings), warnings
+
+
+async def test_a_frozen_process_stops_the_run_instead_of_resuming():
+    # SIGSTOP on the module: nothing in the process runs, so no RPC timeout can
+    # fire; on resume the pending read returns at once. Blocking the event loop
+    # with time.sleep inside a read reproduces that.
+    class FreezingArm(FakeArm):
+        reads = 0
+
+        async def get_joint_positions(self, **kwargs):
+            self.reads += 1
+            if self.reads == 5:
+                time.sleep(0.5)  # noqa: ASYNC251 - freezes the loop on purpose
+            return await super().get_joint_positions(**kwargs)
+
+    arm = FreezingArm(positions=[0.0] * 6)
+    svc = _svc(
+        config=_config(
+            rpc_timeout_s=0.1,
+            safety={"max_start_delta_degs": 1000.0, "stop_on_error": False},
+        ),
+        deps=_deps(policy=FakePolicyClient(action_value=0.01), arm=arm),
+    )
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "late" in status["last_error"]
+    assert arm.stopped >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -3223,6 +3251,246 @@ async def test_ee_pose_status_counts_clamps_made_in_limbs():
     status = await svc.do_command({"command": "status"})
     await svc.do_command({"command": "stop"})
     assert status["clamp_counts"]["translation"] >= 1, status["clamp_counts"]
+
+
+# ---------------------------------------------------------------------------
+# action_space="joints" with limbs
+# ---------------------------------------------------------------------------
+
+_JL_NAMES = (
+    [f"la.joint_{i}" for i in range(6)] + ["lgrip.position"]
+    + [f"ra.joint_{i}" for i in range(6)] + ["rgrip.position"]
+)
+
+
+def _jl_config(**overrides):
+    attrs = {
+        "policy_service": "p",
+        "cameras": {"observation.images.top": "cam"},
+        "limbs": [
+            {"name": "left", "arm": "la",
+             "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+            {"name": "right", "arm": "ra",
+             "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+        ],
+        "fps": 50.0,
+    }
+    attrs.update(overrides)
+    s = Struct()
+    s.update(attrs)
+    return ServiceConfig(name="c", api="rdk:service:generic", model="viam-labs:vla:controller", attributes=s)
+
+
+class _EchoPolicy(FakePolicyClient):
+    """Answers every infer with the observed state repeated: hold still, plus `offsets[i]` on arm i's six
+    joints (grips untouched)."""
+
+    def __init__(self, offsets=(0.0, 0.0), **kw):
+        super().__init__(**kw)
+        self.offsets = offsets
+
+    async def do_command(self, command, **kwargs):
+        if command.get("command") == "infer":
+            self.infer_calls += 1
+            state = np.asarray(command["state"]["values"], dtype=np.float32)
+            chunk = np.tile(state, (self.n, 1))
+            chunk[:, 0:6] += self.offsets[0]
+            chunk[:, 7:13] += self.offsets[1]
+            return {"actions": encode_matrix(chunk), "raw_actions": encode_matrix(chunk), "latency_s": 0.001}
+        return await super().do_command(command, **kwargs)
+
+
+def _jl_deps(action_dim=14, state_names=_JL_NAMES):
+    return {
+        "p": _EchoPolicy(action_dim=action_dim, state_dim=action_dim, n=8, state_names=state_names),
+        "cam": FakeCamera(),
+        "la": FakeArm(positions=[0.0] * 6),
+        "ra": FakeArm(positions=[0.0] * 6),
+        "lgrip": FakeDoCommandGripper(position=100.0),
+        "rgrip": FakeDoCommandGripper(position=100.0),
+    }
+
+
+async def test_joints_limbs_run_both_arms_and_grippers():
+    deps = _jl_deps()
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: len(deps["la"].moves) >= 3 and len(deps["ra"].moves) >= 3, "both arms moving")
+    status = await svc.do_command({"command": "status"})
+    assert svc._safety is svc._limbs._safety  # status.clamp_counts reads the layer that counts
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert deps["lgrip"].position == pytest.approx(100.0) and deps["rgrip"].position == pytest.approx(100.0)
+    assert deps["la"].stopped and deps["ra"].stopped
+
+
+async def test_joints_limbs_stream_runs_both_arms():
+    deps = _jl_deps()
+    svc = _svc(_jl_config(arm_write="stream"), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: len(deps["la"].stream_points) > 10 and len(deps["ra"].stream_points) > 10,
+                      "both arms streaming")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    assert status["stream_points_sent"] > 0
+    assert not deps["la"].moves and not deps["ra"].moves  # no move_to_joint_positions under stream
+    assert deps["la"].stream_closed and deps["ra"].stream_closed
+    assert deps["la"].stopped and deps["ra"].stopped
+
+
+def _offset_deps(offsets):
+    deps = _jl_deps()
+    deps["p"] = _EchoPolicy(offsets=offsets, action_dim=14, state_dim=14, n=8, state_names=_JL_NAMES)
+    deps["la"] = FakeArm(positions=[10.0] * 6)
+    deps["ra"] = FakeArm(positions=[20.0] * 6)
+    return deps
+
+
+async def test_joints_limbs_each_arm_gets_its_own_slice():
+    deps = _offset_deps((1.0, 2.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: deps["la"].moves and deps["ra"].moves, "both arms moving")
+    await svc.do_command({"command": "stop"})
+    assert list(deps["la"].moves[0].values) == pytest.approx([11.0] * 6)
+    assert list(deps["ra"].moves[0].values) == pytest.approx([22.0] * 6)
+
+
+async def test_joints_limbs_far_first_target_refuses_without_moving():
+    deps = _offset_deps((1.0, 170.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "first action is" in status["last_error"] and "max_start_delta_degs" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+    assert deps["la"].stopped >= 1 and deps["ra"].stopped >= 1
+
+
+async def test_joints_limbs_read_failure_at_start_refuses_before_motion():
+    deps = _jl_deps()
+
+    async def boom(**kwargs):
+        raise RuntimeError("arm offline")
+
+    deps["ra"].get_joint_positions = boom
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "could not read" in status["last_error"] and "arm offline" in status["last_error"]
+    assert svc._limbs is None
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_run_a_percent_open_gripper_alongside_a_do_command_one():
+    deps = _jl_deps()
+    deps["lgrip"] = FakePercentOpenGripper(percent_open=1.0)
+    limbs = [{"name": "left", "arm": "la", "gripper": {"type": "percent_open", "name": "lgrip"}},
+             {"name": "right", "arm": "ra", "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}}]
+    svc = _svc(_jl_config(limbs=limbs), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: len(deps["la"].moves) >= 3 and len(deps["ra"].moves) >= 3, "both arms moving")
+    status = await svc.do_command({"command": "status"})
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running", status
+    # The policy echoes both grips at 0.0 (open): Viam's 1.0, the driver's 100.
+    assert ("set", pytest.approx(1.0)) in deps["lgrip"].calls[1:]
+    assert deps["lgrip"].percent_open == pytest.approx(1.0)
+    assert deps["rgrip"].position == pytest.approx(100.0)
+
+
+async def test_joints_limbs_refuse_a_gripper_without_get_percent_open_before_motion():
+    deps = _jl_deps()
+    deps["lgrip"] = FakePercentOpenGripper(unimplemented=True)
+    limbs = [{"name": "left", "arm": "la", "gripper": {"type": "percent_open", "name": "lgrip"}},
+             {"name": "right", "arm": "ra", "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}}]
+    svc = _svc(_jl_config(limbs=limbs), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "does not implement GetPercentOpen" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_state_dim_only_mismatch():
+    deps = _jl_deps()
+    deps["p"].state_dim = 13
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "14" in status["last_error"] and "state_dim=13" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_trace_records_the_measured_state():
+    deps = _offset_deps((1.0, 2.0))
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    # a tick's trace row lands after its moves: a second move means the first row is in
+    await _wait_until(lambda: len(deps["la"].moves) >= 2, "two moves")
+    await svc.do_command({"command": "stop"})
+    trace = await svc.do_command({"command": "trace"})
+    assert trace["measured"][0] == pytest.approx([10.0] * 6 + [0.0] + [20.0] * 6 + [0.0])
+
+
+async def test_joints_limbs_refuse_limits_not_matching_the_arm_before_moving():
+    deps = _jl_deps()
+    cfg = _jl_config(limbs=[
+        {"name": "left", "arm": "la",
+         "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+        {"name": "right", "arm": "ra", "joint_limits_degs": [[-90, 90]] * 5,  # the arm has 6 joints
+         "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+    ])
+    svc = _svc(cfg, deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert 'limb "right"' in status["last_error"] and "joint_limits_degs" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_an_arm_that_starts_outside_its_limits():
+    deps = _jl_deps()
+    deps["la"] = FakeArm(positions=[0.0, 0.0, 0.0, 0.0, 0.0, 100.0])
+    cfg = _jl_config(arm_write="stream", limbs=[
+        {"name": "left", "arm": "la", "joint_limits_degs": [[-90, 90]] * 6,
+         "gripper": {"name": "lgrip", "open_value": 100.0, "closed_value": 0.0}},
+        {"name": "right", "arm": "ra",
+         "gripper": {"name": "rgrip", "open_value": 100.0, "closed_value": 0.0}},
+    ])
+    svc = _svc(cfg, deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert 'limb "left"' in status["last_error"] and "joint 5" in status["last_error"]
+    assert "100" in status["last_error"] and "90" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+    assert not deps["la"].stream_points and not deps["ra"].stream_points
+
+
+async def test_joints_limbs_refuse_wrong_policy_width():
+    deps = _jl_deps(action_dim=13, state_names=None)
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "14" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_refuse_state_names_in_the_wrong_order():
+    deps = _jl_deps(state_names=_JL_NAMES[7:] + _JL_NAMES[:7])
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert "laid out" in status["last_error"] and "'la'" in status["last_error"]
+    assert not deps["la"].moves and not deps["ra"].moves
+
+
+async def test_joints_limbs_move_failure_stops_both_arms():
+    deps = _jl_deps()
+    deps["ra"].fail_next_move = True
+    svc = _svc(_jl_config(), deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    status = await _wait_for_state(svc, "error")
+    assert status["last_error"]
+    assert deps["la"].stopped >= 1 and deps["ra"].stopped >= 1
 
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ def _req_dir(tmp_path: Path) -> Path:
         "lerobot @ git+https://github.com/huggingface/lerobot@abc\n"
         "einops==0.8.1\n"
     )
-    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3"):
+    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot", "xvla"):
         (d / f"{stem}.txt").write_text(f"{stem}-dep==1.0\n")
     return d
 
@@ -38,6 +38,8 @@ def _req_dir(tmp_path: Path) -> Path:
         ("pi05", "pi.txt"),
         ("cosmos3_edge", "cosmos3.txt"),
         ("cosmos3_nano", "cosmos3.txt"),
+        ("groot", "groot.txt"),
+        ("xvla", "xvla.txt"),
     ],
 )
 def test_type_maps_to_base_and_its_extra(tmp_path, policy_type, extra):
@@ -52,8 +54,8 @@ def test_base_only_types(tmp_path, policy_type):
 
 
 def test_unlisted_type_is_refused_with_the_supported_list(tmp_path):
-    with pytest.raises(ins.InstallError, match="'groot'.*smolvla"):
-        ins.requirement_files(_req_dir(tmp_path), "groot")
+    with pytest.raises(ins.InstallError, match="'wall_x'.*smolvla"):
+        ins.requirement_files(_req_dir(tmp_path), "wall_x")
 
 
 def test_digest_changes_with_file_contents_and_jetson_settings(tmp_path):
@@ -159,6 +161,8 @@ def env(tmp_path, monkeypatch):
     log = tmp_path / "uv.log"
     monkeypatch.setenv("UV_LOG", str(log))
     monkeypatch.setattr(ins, "is_jetson", lambda: False)
+    # Hermetic: a test session that imported torch must not look like a stale module process.
+    monkeypatch.setattr(ins, "_STACK_MODULES", ("_vla_test_stack",), raising=False)
     return log
 
 
@@ -331,3 +335,23 @@ async def test_unwritable_marker_raises_install_error(tmp_path, env):
     (prefix / ".vla-installed-smolvla.sha256").mkdir()  # os.replace onto a directory fails
     with pytest.raises(ins.InstallError, match="installed, but could not write"):
         await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+
+
+async def test_install_into_a_process_that_already_imported_the_stack_restarts_it(tmp_path, env, monkeypatch):
+    # An earlier policy imported LeRobot; its optional imports cached the absence of
+    # deps this install adds (GR00T's dm-tree). Only a fresh process sees them.
+    d, prefix = _req_dir(tmp_path), tmp_path / "venv"
+    _fake_uv(prefix)
+    monkeypatch.setitem(sys.modules, "_vla_test_stack", object())
+    monkeypatch.setattr(ins, "_RESTART_DELAY_S", 0, raising=False)
+    exits = []
+    monkeypatch.setattr(ins.os, "_exit", exits.append)
+    with pytest.raises(ins.InstallError, match="_vla_test_stack.*restart"):
+        await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+    assert (prefix / ".vla-installed-smolvla.sha256").exists()  # the restarted process skips the install
+    await asyncio.sleep(0.01)
+    assert exits == [1]
+    # Marker matches: nothing installed, nothing stale, no restart.
+    await ins.ensure_installed("smolvla", req_dir=d, prefix=prefix)
+    await asyncio.sleep(0.01)
+    assert exits == [1]

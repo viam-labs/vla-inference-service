@@ -43,6 +43,8 @@ TYPE_FILES: dict[str, str | None] = {
     "pi05": "pi.txt",
     "cosmos3_edge": "cosmos3.txt",
     "cosmos3_nano": "cosmos3.txt",
+    "groot": "groot.txt",
+    "xvla": "xvla.txt",
     "act": None,
     "tdmpc": None,
     "vqbet": None,
@@ -63,6 +65,17 @@ _JETSON_DROP = re.compile(
     r"\s*(==|@|;|$)",
     re.IGNORECASE,
 )
+
+
+# Top-level packages an install can add to or upgrade. If any is already imported,
+# this process holds stale modules: LeRobot's optional imports cached a missing
+# dep as None (GR00T's dm-tree), and an upgraded transformers can't replace the
+# one already loaded. Purging sys.modules can't fix that safely (torch and other
+# C extensions don't re-import; loaded policies keep the old classes), so the
+# module exits and viam-server restarts it, by which point the marker is written.
+_STACK_MODULES = ("torch", "lerobot", "transformers")
+# Long enough for the failed load's status and log to go out before the exit.
+_RESTART_DELAY_S = 2.0
 
 
 class InstallError(VLAError):
@@ -291,6 +304,13 @@ async def ensure_installed(
         except OSError as exc:
             raise InstallError(f"installed, but could not write {marker}: {exc}") from exc
         LOGGER.info("%s policy stack installed", policy_type)
+        stale = [m for m in _STACK_MODULES if m in sys.modules]
+        if stale:
+            asyncio.get_running_loop().call_later(_RESTART_DELAY_S, os._exit, 1)
+            raise InstallError(
+                f"installed the {policy_type} policy stack, but this process already imported "
+                f"{', '.join(stale)}; exiting so viam-server restarts the module with the new packages"
+            )
 
 
 async def ensure_installed_for_checkpoint(checkpoint_dir: str, *, prefix: Path | None = None) -> None:

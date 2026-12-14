@@ -118,6 +118,14 @@ def test_preprocess_image_size_is_height_width_not_the_configs_width_height():
     assert _specs(cfg).preprocess_image_size == [480, 640]
 
 
+def test_preprocess_image_size_for_xvla_is_already_height_width():
+    # xvla calls resize_with_pad(img, *value), so its pair is (height, width).
+    cfg = _fake_cfg(image_keys=["observation.images.top"])
+    cfg.type = "xvla"
+    cfg.resize_imgs_with_padding = [480, 640]
+    assert _specs(cfg).preprocess_image_size == [480, 640]
+
+
 def test_preprocess_image_size_is_none_for_a_policy_that_does_no_resize():
     # No attribute at all: this module is generic over any LeRobot-registered
     # policy, and the caller must fall back to the declared shape rather than
@@ -346,6 +354,19 @@ def test_num_steps_maps_to_evo1_num_inference_timesteps():
     cfg = SimpleNamespace(type="evo1", num_inference_timesteps=32)
     LeRobotBackend._apply_num_steps(cfg, 8)
     assert cfg.num_inference_timesteps == 8
+
+
+def test_num_steps_maps_to_xvla_num_denoising_steps():
+    cfg = SimpleNamespace(type="xvla", num_denoising_steps=10)
+    LeRobotBackend._apply_num_steps(cfg, 4)
+    assert cfg.num_denoising_steps == 4
+
+
+def test_dtype_is_set_on_xvla():
+    torch = pytest.importorskip("torch")
+    cfg = SimpleNamespace(type="xvla", dtype=torch.float32)
+    LeRobotBackend._apply_dtype(cfg, "bfloat16")
+    assert cfg.dtype is torch.bfloat16
 
 
 def test_build_specs_carries_dataset_info():

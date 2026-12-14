@@ -1065,8 +1065,9 @@ def test_ee_pose_parses_limbs_and_defaults():
     assert cfg.safety.max_tcp_delta_mm == 40.0
 
 
-def test_ee_pose_accepts_a_percent_open_limb_gripper():
-    raw = _ee()
+@pytest.mark.parametrize("make", [lambda: _ee(), lambda: _jl()], ids=["ee-pose", "joints"])
+def test_limbs_accept_a_percent_open_gripper(make):
+    raw = make()
     raw["limbs"][0]["gripper"] = {"type": "percent_open", "name": "lg"}
     cfg = ControllerConfig.parse(raw)
     assert cfg.limbs[0].gripper == {"type": "percent_open", "name": "lg"}
@@ -1128,6 +1129,18 @@ def test_ee_pose_rejects_bad_limb(limb_patch, match):
         ControllerConfig.parse(raw)
 
 
+def test_ee_pose_reference_frame_defaults_to_world_and_is_kept():
+    raw = _ee()
+    assert [l.reference_frame for l in ControllerConfig.parse(raw).limbs] == ["world", "world"]
+    raw["limbs"][0]["reference_frame"] = "left-arm_origin"
+    cfg = ControllerConfig.parse(raw)
+    assert [l.reference_frame for l in cfg.limbs] == ["left-arm_origin", "world"]
+    for bad in (5, ""):
+        raw["limbs"][0]["reference_frame"] = bad
+        with pytest.raises(ConfigError, match=r"limbs\[0\]\.reference_frame"):
+            ControllerConfig.parse(raw)
+
+
 def test_ee_pose_rejects_duplicate_names_and_frames():
     raw = _ee()
     raw["limbs"][1]["name"] = "left"
@@ -1157,6 +1170,119 @@ def test_ee_pose_rejects_a_limb_gripper_that_is_not_normalized(kind):
     raw["limbs"][0]["gripper"]["type"] = kind
     with pytest.raises(ConfigError, match="percent_open.*do_command"):
         ControllerConfig.parse(raw)
+
+
+# --- action_space="joints" with limbs ---------------------------------------
+
+def _jl(**overrides):
+    raw = {
+        "policy_service": "p",
+        "cameras": {"top": "cam"},
+        "limbs": [
+            {"name": "left", "arm": "la",
+             "gripper": {"name": "lg", "open_value": 100.0, "closed_value": 0.0}},
+            {"name": "right", "arm": "ra",
+             "gripper": {"name": "rg", "open_value": 100.0, "closed_value": 0.0}},
+        ],
+    }
+    raw.update(overrides)
+    return raw
+
+
+def test_joints_limbs_parse():
+    cfg = ControllerConfig.parse(_jl())
+    assert cfg.action_space == "joints"
+    assert [l.name for l in cfg.limbs] == ["left", "right"]
+    assert cfg.arm == "" and cfg.motion == ""
+    assert all(l.frame == "" for l in cfg.limbs)
+
+
+def test_joints_limbs_smooth_rows_defaults_off_and_refuses_nonzero():
+    assert ControllerConfig.parse(_jl()).smooth_rows == 0
+    assert ControllerConfig.parse(_jl(smooth_rows=0)).smooth_rows == 0
+    with pytest.raises(ConfigError, match="smooth_rows.*limbs"):
+        ControllerConfig.parse(_jl(smooth_rows=7))
+
+
+def test_joints_limbs_accept_stream():
+    cfg = ControllerConfig.parse(_jl(arm_write="stream"))
+    assert cfg.arm_write == "stream" and cfg.stream_interp == "cubic"
+
+
+def test_limbs_refuse_shared_gripper_or_gripper_named_like_an_arm():
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["gripper"]["name"]}
+    with pytest.raises(ConfigError, match="gripper.name must be unique"):
+        ControllerConfig.parse(raw)
+    raw = _jl()
+    raw["limbs"][1]["gripper"] = {**raw["limbs"][1]["gripper"], "name": raw["limbs"][0]["arm"]}
+    with pytest.raises(ConfigError, match="gripper.name"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_dependencies_and_rpc_timeout():
+    cfg = ControllerConfig.parse(_jl())
+    assert set(cfg.dependencies()) == {"p", "cam", "la", "lg", "ra", "rg"}
+    assert cfg.rpc_timeout_s == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"arm": "a"}, "arm"),
+        ({"gripper": {"type": "do_command", "name": "g", "open_value": 1, "closed_value": 0}}, "gripper"),
+        ({"state_joint_indices": [0]}, "state_joint_indices"),
+        ({"state_units": "radians"}, "state_units"),
+        ({"action_units": "radians"}, "action_units"),
+        ({"safety": {"joint_limits_degs": [[-1, 1]]}}, r"limbs\[\]\.joint_limits_degs"),
+        ({"motion": "builtin"}, "motion"),
+    ],
+)
+def test_joints_limbs_rejects(overrides, match):
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(_jl(**overrides))
+
+
+@pytest.mark.parametrize(
+    "limb_patch, match",
+    [
+        ({"frame": "f"}, "frame"),
+        ({"reference_frame": "world"}, "reference_frame"),
+        ({"gripper": None}, "gripper"),
+    ],
+)
+def test_joints_limbs_rejects_bad_limb(limb_patch, match):
+    raw = _jl()
+    limb = {**raw["limbs"][0], **limb_patch}
+    raw["limbs"][0] = {k: v for k, v in limb.items() if v is not None}
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_limbs_rejects_duplicate_arms():
+    raw = _jl()
+    raw["limbs"][1]["arm"] = "la"
+    with pytest.raises(ConfigError, match="unique"):
+        ControllerConfig.parse(raw)
+
+
+def test_delta_ee_rejects_limbs():
+    with pytest.raises(ConfigError, match='"ee-pose" or "joints"'):
+        ControllerConfig.parse(
+            {**_jl(), "action_space": "delta-ee"}
+        )
+
+
+def test_ee_pose_limb_without_frame_refused():
+    raw = _ee()
+    del raw["limbs"][0]["frame"]
+    with pytest.raises(ConfigError, match="frame is required"):
+        ControllerConfig.parse(raw)
+
+
+def test_joints_without_limbs_still_requires_arm():
+    with pytest.raises(ConfigError, match="arm is required"):
+        ControllerConfig.parse({"policy_service": "p", "cameras": {"top": "cam"}})
 
 
 def test_cameras_as_a_list_parses_and_declares_dependencies():
@@ -1195,3 +1321,34 @@ def test_check_joint_limits_len_counts_an_arm_joint_gripper():
     check_joint_limits_len([[-90, 90]] * 6, 5, "arm_joint")  # 5 joints + 1 degree gripper
     with pytest.raises(ConfigError, match="expected 5"):
         check_joint_limits_len([[-90, 90]] * 6, 5, "none")
+
+
+def test_joints_limbs_parse_per_limb_joint_limits():
+    raw = _jl()
+    raw["limbs"][0]["joint_limits_degs"] = [[-90, 90]] * 6
+    cfg = ControllerConfig.parse(raw)
+    assert cfg.limbs[0].joint_limits_degs == [(-90.0, 90.0)] * 6
+    assert cfg.limbs[1].joint_limits_degs is None
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ("x", r"limbs\[1\]\.joint_limits_degs must be a list"),
+        ([[1]], r"limbs\[1\]\.joint_limits_degs\[0\] must be \[min, max\]"),
+        ([[5, -5]], r"limbs\[1\]\.joint_limits_degs\[0\]: min"),
+        ([["a", 1]], r"limbs\[1\]\.joint_limits_degs\[0\]\[0\]"),
+    ],
+)
+def test_joints_limbs_reject_bad_limb_limits(bad, match):
+    raw = _jl()
+    raw["limbs"][1]["joint_limits_degs"] = bad
+    with pytest.raises(ConfigError, match=match):
+        ControllerConfig.parse(raw)
+
+
+def test_ee_pose_limbs_reject_joint_limits():
+    raw = _ee()
+    raw["limbs"][0]["joint_limits_degs"] = [[-1, 1]]
+    with pytest.raises(ConfigError, match=r"limbs\[0\]\.joint_limits_degs.*joints"):
+        ControllerConfig.parse(raw)
