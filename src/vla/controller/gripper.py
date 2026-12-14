@@ -112,6 +112,9 @@ class GripperAdapter(abc.ABC):
         """
         return self.in_state and self.arm_joint_index is None
 
+    async def check_supported(self) -> None:
+        """Raise `GripperRuntimeError` if the gripper cannot serve this variant. No-op by default."""
+
     async def read(self) -> float:
         raise NotImplementedError
 
@@ -189,9 +192,26 @@ class PercentOpenGripper(GripperAdapter):
         return GripperRuntimeError(
             f"gripper {self.dependency_name!r} does not implement {method}; "
             'gripper.type="percent_open" needs a gripper module version that implements '
-            "SetPercentOpen and GetPercentOpen. Upgrade the gripper module, or use "
+            "GetProperties, SetPercentOpen and GetPercentOpen. Upgrade the gripper module, or use "
             'gripper.type="do_command" with its open_value/closed_value.'
         )
+
+    async def check_supported(self) -> None:
+        # GetProperties says whether the gripper can measure its opening at all: a vacuum or
+        # suction gripper reports false, and its GetPercentOpen need not fail, so the read
+        # alone would not catch it.
+        try:
+            props = await self._gripper.get_properties()
+        except Exception as exc:
+            if _is_unimplemented(exc):
+                raise self._unimplemented("GetProperties") from exc
+            raise
+        if not props.percent_open_supported:
+            raise GripperRuntimeError(
+                f"gripper {self.dependency_name!r} reports percent_open_supported=false: it cannot "
+                'measure its opening (a vacuum or suction gripper, for example), so gripper.type="percent_open" '
+                "cannot drive it. Command it outside the policy, or use a gripper that supports it."
+            )
 
     async def read(self) -> float:
         try:

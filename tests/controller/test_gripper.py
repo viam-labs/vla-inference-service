@@ -212,6 +212,23 @@ async def test_percent_open_write_names_the_fix_when_set_percent_open_is_unimple
         await adapter.write(0.5)
 
 
+@pytest.mark.parametrize(
+    "fake,match",
+    [
+        (FakePercentOpenGripper(supported=False), "percent_open_supported=false"),
+        (FakePercentOpenGripper(unimplemented=True), "does not implement GetProperties"),
+    ],
+    ids=["unsupported", "unimplemented"],
+)
+async def test_percent_open_check_supported_refuses(fake, match):
+    with pytest.raises(GripperRuntimeError, match=match):
+        await _pct(fake).check_supported()
+
+
+async def test_percent_open_check_supported_passes_a_supporting_gripper():
+    await _pct(FakePercentOpenGripper()).check_supported()
+
+
 async def test_percent_open_other_grpc_errors_propagate_unchanged():
     class Unavailable(FakePercentOpenGripper):
         async def get_percent_open(self, **kw):

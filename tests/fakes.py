@@ -15,6 +15,7 @@ import numpy as np
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError
 from viam.components.arm import Arm
+from viam.proto.component.gripper import GetPropertiesResponse
 
 
 def default_pose(x=305.4, y=-12.75, z=231.9, o_x=0.0139, o_y=-0.0271, o_z=-0.9995, theta=41.7):
@@ -301,14 +302,21 @@ class FakePercentOpenGripper:
     the opposite of the controller's channel, and is untyped and echoed back
     like `FakeDoCommandGripper.position`, so a bad payload reaches the caller
     unchanged. `unimplemented=True` raises what viam-server sends for a
-    gripper module that predates the two RPCs. `calls` records each call in
-    order as `("get",)` or `("set", value)`.
+    gripper module that predates the three RPCs; `supported` is what
+    GetProperties reports as `percent_open_supported`. `calls` records each call in
+    order as `("properties",)`, `("get",)` or `("set", value)`.
     """
 
-    def __init__(self, percent_open=1.0, unimplemented=False):
+    def __init__(self, percent_open=1.0, unimplemented=False, supported=True):
         self.percent_open = percent_open
         self.unimplemented = unimplemented
+        self.supported = supported
         self.calls = []
+
+    async def get_properties(self, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("properties",))
+        self._check("GetProperties")
+        return GetPropertiesResponse(percent_open_supported=self.supported)
 
     def _check(self, method):
         if self.unimplemented:

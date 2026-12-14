@@ -827,10 +827,15 @@ async def test_do_command_gripper_write_order_is_after_arm_move_not_before():
         (
             _PERCENT_OPEN_GRIPPER,
             lambda: FakePercentOpenGripper(unimplemented=True),
-            "does not implement GetPercentOpen",
+            "does not implement GetProperties",
+        ),
+        (
+            _PERCENT_OPEN_GRIPPER,
+            lambda: FakePercentOpenGripper(supported=False),
+            "percent_open_supported=false",
         ),
     ],
-    ids=["do_command-read-key-mismatch", "percent_open-unimplemented"],
+    ids=["do_command-read-key-mismatch", "percent_open-unimplemented", "percent_open-unsupported"],
 )
 async def test_a_failing_gripper_read_is_caught_before_any_arm_motion(
     gripper_block, gripper_factory, expected
@@ -3032,8 +3037,8 @@ async def test_a_percent_open_gripper_is_written_inverted_after_the_arm_move():
     await svc.do_command({"command": "stop"})
     assert status["last_error"] == ""
     assert len(arm.moves) >= 1
-    # Preflight: read, then write back what was read (1.0 open -> 0.0 -> 1.0 open).
-    assert g.calls[:2] == [("get",), ("set", pytest.approx(1.0))]
+    # Preflight: properties, read, then write back what was read (1.0 open -> 0.0 -> 1.0 open).
+    assert g.calls[:3] == [("properties",), ("get",), ("set", pytest.approx(1.0))]
     sets = [c[1] for c in g.calls if c[0] == "set"]
     assert sets[-1] == pytest.approx(0.8), sets
 
