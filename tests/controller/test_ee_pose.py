@@ -21,10 +21,10 @@ pytestmark = pytest.mark.asyncio
 DOWN = dict(o_x=0.0, o_y=0.0, o_z=-1.0, theta=0.0)
 
 
-def _limbs(safety=None, positions=(30.0, 70.0)):
+def _limbs(safety=None, positions=(30.0, 70.0), reference_frames=("world", "world")):
     cfgs = [
-        LimbConfig("left", "la", "lg", {"type": "do_command", "name": "lgrip", "open_value": 100.0, "closed_value": 0.0}),
-        LimbConfig("right", "ra", "rg", {"type": "do_command", "name": "rgrip", "open_value": 100.0, "closed_value": 0.0}),
+        LimbConfig("left", "la", "lg", {"type": "do_command", "name": "lgrip", "open_value": 100.0, "closed_value": 0.0}, reference_frames[0]),
+        LimbConfig("right", "ra", "rg", {"type": "do_command", "name": "rgrip", "open_value": 100.0, "closed_value": 0.0}, reference_frames[1]),
     ]
     motion = FakeMotion({"lg": Pose(x=300, y=300, z=400, o_x=0.3, o_y=-0.2, o_z=-0.93, theta=25.0), "rg": Pose(x=300, y=-300, z=400, **DOWN)})
     grips = {"lgrip": FakeDoCommandGripper(position=positions[0]), "rgrip": FakeDoCommandGripper(position=positions[1])}
@@ -78,6 +78,7 @@ async def test_command_streams_each_limb_and_writes_grips():
     assert [m["component_name"] for m in moves] == ["lg", "rg"]
     assert motion.poses["lg"].z == pytest.approx(410.0, abs=1e-6)
     assert motion.poses["rg"].x == pytest.approx(305.0, abs=1e-6)
+    assert set(motion.frames) == {"world"}
     assert grips["lgrip"].position == pytest.approx(0.0)  # closure 1 -> closed_value 0
     assert grips["rgrip"].position == pytest.approx(75.0)
 
@@ -209,3 +210,14 @@ async def test_a_slow_grip_write_does_not_stall_the_teleop_stream():
     await asyncio.sleep(1.2)
     assert sets == [pytest.approx(90.0), pytest.approx(60.0)]  # then only the newest value
     await limbs.stop()
+
+
+async def test_reference_frame_reaches_get_pose_teleop_start_and_teleop_move():
+    limbs, motion, _, _ = _limbs(reference_frames=("la_origin", "ra_origin"))
+    await limbs.start()
+    state = await limbs.read_state()
+    motion.frames.clear()
+    await limbs.command(state, first=True)
+    assert set(motion.frames) == {"la_origin", "ra_origin"}
+    starts = [json.loads(c["teleop_start"]) for c in motion.commands if "teleop_start" in c]
+    assert [s["destination"]["referenceFrame"] for s in starts] == ["la_origin", "ra_origin"]
