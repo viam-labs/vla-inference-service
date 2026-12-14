@@ -149,3 +149,22 @@ async def test_limb_joint_limits_hold_under_stream():
     await limbs.stop()
     assert arms["la"].stream_points
     assert all(max(p.positions) <= 1.0 for p in arms["la"].stream_points)
+
+
+async def test_a_tick_frozen_during_the_reads_stops_before_any_move():
+    from vla.controller.service import TickSchedule
+
+    limbs, arms, _, _ = _limbs()
+    now = [0.0]
+    schedule = TickSchedule(0.1, lambda: now[0], catch_up=False, max_late_s=2.0)
+    schedule.nominal()
+    read = arms["la"].get_joint_positions
+
+    async def frozen(*a, **k):
+        now[0] += 30.0
+        return await read(*a, **k)
+
+    arms["la"].get_joint_positions = frozen
+    with pytest.raises(RuntimeError, match="late"):
+        await limbs.command(np.array([1.0] * 6 + [0.0] + [11.0] * 6 + [1.0]), first=False, nominal=schedule.nominal)
+    assert arms["la"].moves == [] and arms["ra"].moves == []

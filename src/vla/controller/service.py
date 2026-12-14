@@ -1177,10 +1177,7 @@ class VLAController(Generic, EasyResource):
             try:
                 if self._limbs is not None:
                     nominal_t, send_t = schedule.nominal(), self._clock()
-                    if isinstance(self._limbs, JointLimbs):
-                        clamped = await self._limbs.command(action, first=first, nominal=schedule.nominal)
-                    else:
-                        clamped = await self._limbs.command(action, first=first)
+                    clamped = await self._limbs.command(action, first=first, nominal=schedule.nominal)
                     first = False
                     measured = self._limbs.last_measured  # joints limbs only
                     self._trace.append((
