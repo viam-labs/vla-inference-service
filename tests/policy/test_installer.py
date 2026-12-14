@@ -22,7 +22,7 @@ def _req_dir(tmp_path: Path) -> Path:
         "lerobot @ git+https://github.com/huggingface/lerobot@abc\n"
         "einops==0.8.1\n"
     )
-    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3"):
+    for stem in ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot"):
         (d / f"{stem}.txt").write_text(f"{stem}-dep==1.0\n")
     return d
 
@@ -38,6 +38,7 @@ def _req_dir(tmp_path: Path) -> Path:
         ("pi05", "pi.txt"),
         ("cosmos3_edge", "cosmos3.txt"),
         ("cosmos3_nano", "cosmos3.txt"),
+        ("groot", "groot.txt"),
     ],
 )
 def test_type_maps_to_base_and_its_extra(tmp_path, policy_type, extra):
@@ -52,8 +53,8 @@ def test_base_only_types(tmp_path, policy_type):
 
 
 def test_unlisted_type_is_refused_with_the_supported_list(tmp_path):
-    with pytest.raises(ins.InstallError, match="'groot'.*smolvla"):
-        ins.requirement_files(_req_dir(tmp_path), "groot")
+    with pytest.raises(ins.InstallError, match="'wall_x'.*smolvla"):
+        ins.requirement_files(_req_dir(tmp_path), "wall_x")
 
 
 def test_digest_changes_with_file_contents_and_jetson_settings(tmp_path):
