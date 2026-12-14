@@ -104,11 +104,6 @@ class Limbs:
         return self._sent
 
     @property
-    def last_measured(self) -> None:
-        """Joints limbs only (their trace records the measured state)."""
-        return None
-
-    @property
     def width(self) -> int:
         return (POSE_DIM + 1) * len(self._limbs)
 

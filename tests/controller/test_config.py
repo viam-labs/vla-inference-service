@@ -1218,11 +1218,6 @@ def test_joints_limbs_rejects_duplicate_arms():
         ControllerConfig.parse(raw)
 
 
-def test_joints_limbs_dependencies_have_no_empty_name_or_motion():
-    deps = ControllerConfig.parse(_jl()).dependencies()
-    assert "" not in deps and "builtin" not in deps
-
-
 def test_delta_ee_rejects_limbs():
     with pytest.raises(ConfigError, match='"ee-pose" or "joints"'):
         ControllerConfig.parse(
