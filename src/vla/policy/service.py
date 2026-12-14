@@ -146,7 +146,18 @@ class VLAPolicy(Generic, EasyResource):
             if queue.locked():
                 LOGGER.info("waiting for another policy's load to finish")
             async with queue:
-                await asyncio.wait_for(self._load_now(cfg, backend, checkpoint), timeout=cfg.load_timeout_s)
+                # Set once this task stops waiting (cancel, close, load_timeout_s), so a
+                # thread still queued on _LOAD_LOCK skips a load nobody will use.
+                abandoned = threading.Event()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(
+                            self._executor, self._load_and_warmup, backend, checkpoint, cfg, abandoned
+                        ),
+                        timeout=cfg.load_timeout_s,
+                    )
+                finally:
+                    abandoned.set()
             self._state = "ready"
             LOGGER.info("policy ready: %s", backend.specs)
         except asyncio.TimeoutError:
@@ -182,18 +193,6 @@ class VLAPolicy(Generic, EasyResource):
         # close, load_timeout_s) must reach the uv subprocess.
         await ensure_installed_for_checkpoint(checkpoint)
         return checkpoint
-
-    async def _load_now(self, cfg: PolicyConfig, backend: Any, checkpoint: Any) -> None:
-        """Load + warmup once it is this service's turn: bounded by `cfg.load_timeout_s` again."""
-        # Set once this task stops waiting (cancel, close, load_timeout_s), so a
-        # thread still queued on _LOAD_LOCK skips a load nobody will use.
-        abandoned = threading.Event()
-        try:
-            await asyncio.get_running_loop().run_in_executor(
-                self._executor, self._load_and_warmup, backend, checkpoint, cfg, abandoned
-            )
-        finally:
-            abandoned.set()
 
     def _load_and_warmup(
         self, backend: Any, checkpoint: Any, cfg: PolicyConfig, abandoned: threading.Event
