@@ -50,8 +50,6 @@ class JointLimbs:
         stream: Mapping[str, Any] | None = None,
     ) -> None:
         """`stream`: ArmStream's fps, stream_hz and interp under arm_write="stream"; None writes setpoints."""
-        if len(grippers) != len(limbs):
-            raise ValueError("one gripper adapter per limb")
         self._limbs = list(limbs)
         self._arms = dict(arms)
         self._grippers = list(grippers)
@@ -59,7 +57,6 @@ class JointLimbs:
         self._safety = safety
         self._rpc_s = rpc_timeout_s
         self._extra = dict(arm_move_extra)
-        self._joints: list[int] | None = None  # joints per arm, from the first read
         self._pos: list[list[float]] = []  # each arm's joints from the latest read
         self._sent: np.ndarray | None = None
         self._measured: np.ndarray | None = None
@@ -82,9 +79,7 @@ class JointLimbs:
 
     @property
     def width(self) -> int:
-        if self._joints is None:
-            raise RuntimeError("read_state() first: the width comes from the arms")
-        return sum(n + 1 for n in self._joints)
+        return sum(self.joint_counts) + len(self._limbs)
 
     @property
     def components(self) -> list[str]:
@@ -93,9 +88,9 @@ class JointLimbs:
 
     @property
     def joint_counts(self) -> list[int]:
-        if self._joints is None:
+        if not self._pos:
             raise RuntimeError("read_state() first")
-        return self._joints
+        return [len(p) for p in self._pos]
 
     async def _read(self) -> list[np.ndarray]:
         joints = asyncio.gather(*(
@@ -103,7 +98,6 @@ class JointLimbs:
             for l in self._limbs))
         grips = asyncio.gather(*(_bounded(g.read(), self._rpc_s, "gripper read") for g in self._grippers))
         joints, grips = await asyncio.gather(joints, grips)
-        self._joints = [len(j.values) for j in joints]
         self._pos = [list(j.values) for j in joints]
         return [np.array([*j.values, g], dtype=np.float64) for j, g in zip(joints, grips)]
 

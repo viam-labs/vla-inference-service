@@ -3196,13 +3196,20 @@ def _jl_config(**overrides):
 
 
 class _EchoPolicy(FakePolicyClient):
-    """Answers every infer with the observed state repeated: hold still."""
+    """Answers every infer with the observed state repeated: hold still, plus `offsets[i]` on arm i's six
+    joints (grips untouched)."""
+
+    def __init__(self, offsets=(0.0, 0.0), **kw):
+        super().__init__(**kw)
+        self.offsets = offsets
 
     async def do_command(self, command, **kwargs):
         if command.get("command") == "infer":
             self.infer_calls += 1
             state = np.asarray(command["state"]["values"], dtype=np.float32)
             chunk = np.tile(state, (self.n, 1))
+            chunk[:, 0:6] += self.offsets[0]
+            chunk[:, 7:13] += self.offsets[1]
             return {"actions": encode_matrix(chunk), "raw_actions": encode_matrix(chunk), "latency_s": 0.001}
         return await super().do_command(command, **kwargs)
 
@@ -3246,27 +3253,9 @@ async def test_joints_limbs_stream_runs_both_arms():
     assert deps["la"].stopped and deps["ra"].stopped
 
 
-class _OffsetPolicy(_EchoPolicy):
-    """Holds the observed state but adds `offsets[i]` to arm i's six joints (grips untouched)."""
-
-    def __init__(self, offsets=(1.0, 2.0), **kw):
-        super().__init__(**kw)
-        self.offsets = offsets
-
-    async def do_command(self, command, **kwargs):
-        if command.get("command") == "infer":
-            self.infer_calls += 1
-            state = np.asarray(command["state"]["values"], dtype=np.float32)
-            chunk = np.tile(state, (self.n, 1))
-            chunk[:, 0:6] += self.offsets[0]
-            chunk[:, 7:13] += self.offsets[1]
-            return {"actions": encode_matrix(chunk), "raw_actions": encode_matrix(chunk), "latency_s": 0.001}
-        return await FakePolicyClient.do_command(self, command, **kwargs)
-
-
 def _offset_deps(offsets):
     deps = _jl_deps()
-    deps["p"] = _OffsetPolicy(offsets=offsets, action_dim=14, state_dim=14, n=8, state_names=_JL_NAMES)
+    deps["p"] = _EchoPolicy(offsets=offsets, action_dim=14, state_dim=14, n=8, state_names=_JL_NAMES)
     deps["la"] = FakeArm(positions=[10.0] * 6)
     deps["ra"] = FakeArm(positions=[20.0] * 6)
     return deps
