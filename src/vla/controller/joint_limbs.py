@@ -136,9 +136,11 @@ class JointLimbs:
     async def command(self, action: np.ndarray, *, first: bool, nominal: Callable[[], float] | None = None) -> bool:
         """Check, clamp and write one row. Returns whether any value was clamped.
 
-        `nominal` is the tick's TickSchedule.nominal, asked after the reads (as single-arm stream does) to stamp
-        streamed points; setpoints ignore it."""
+        `nominal` is the tick's TickSchedule.nominal, asked after the reads and before any write (as single-arm
+        does): a tick frozen during the reads stops here instead of sending a move from a stale chunk. Its value
+        stamps streamed points."""
         current = await self._read()
+        nominal_t = nominal() if nominal is not None else 0.0
         self._measured = np.concatenate(current)
         row = np.asarray(action, dtype=np.float64)
         if row.shape != (self.width,):
@@ -157,7 +159,6 @@ class JointLimbs:
         if self._streams:
             for stream in self._streams:
                 stream.check()
-            nominal_t = nominal() if nominal is not None else 0.0
             for stream, s in zip(self._streams, safe):
                 await stream.send([float(v) for v in s[:-1]], nominal_t)
         else:

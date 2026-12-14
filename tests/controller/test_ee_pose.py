@@ -221,3 +221,26 @@ async def test_reference_frame_reaches_get_pose_teleop_start_and_teleop_move():
     assert set(motion.frames) == {"la_origin", "ra_origin"}
     starts = [json.loads(c["teleop_start"]) for c in motion.commands if "teleop_start" in c]
     assert [s["destination"]["referenceFrame"] for s in starts] == ["la_origin", "ra_origin"]
+
+
+async def test_a_tick_frozen_during_the_pose_reads_stops_before_any_move():
+    from vla.controller.service import TickSchedule
+
+    limbs, motion, _, _ = _limbs()
+    await limbs.start()
+    target = await limbs.read_state()
+    await limbs.command(target, first=True)
+    now = [0.0]
+    schedule = TickSchedule(0.1, lambda: now[0], catch_up=False, max_late_s=2.0)
+    schedule.nominal()
+    get_pose = motion.get_pose
+
+    async def frozen(*a, **k):
+        now[0] += 30.0
+        return await get_pose(*a, **k)
+
+    motion.get_pose = frozen
+    sent = len([c for c in motion.commands if "teleop_move" in c])
+    with pytest.raises(RuntimeError, match="late"):
+        await limbs.command(target, first=False, nominal=schedule.nominal)
+    assert len([c for c in motion.commands if "teleop_move" in c]) == sent

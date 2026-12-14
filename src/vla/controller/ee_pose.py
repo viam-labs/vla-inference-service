@@ -36,7 +36,7 @@ with the measured one and raises `SafetyError` once it leads by more than
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from google.protobuf import json_format
@@ -137,8 +137,11 @@ class Limbs:
         self._last = None
         self._started = True
 
-    async def command(self, action: np.ndarray, *, first: bool) -> bool:
-        """Clamp and stream one row. Returns whether any limb's step was clamped."""
+    async def command(self, action: np.ndarray, *, first: bool, nominal: Callable[[], float] | None = None) -> bool:
+        """Clamp and stream one row. Returns whether any limb's step was clamped.
+
+        `nominal` is the tick's TickSchedule.nominal, asked after the pose reads and before any write: a tick
+        frozen during the reads stops there instead of sending a move from a stale chunk."""
         row = np.asarray(action, dtype=np.float64)
         if row.shape != (self.width,):
             raise SafetyError(f"an ee-pose action must have {self.width} dimensions, got shape {row.shape}")
@@ -173,6 +176,8 @@ class Limbs:
                         "(check the motion service's teleop_status)"
                     )
 
+        if nominal is not None:
+            nominal()
         counts = self._safety.clamp_counts
         before = sum(counts.values())
         commanded = [state_compose(ref, self._safety.apply(state_delta(ref, tgt))) for ref, tgt in zip(refs, targets)]

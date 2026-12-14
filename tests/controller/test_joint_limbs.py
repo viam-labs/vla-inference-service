@@ -139,3 +139,22 @@ async def test_limb_joint_limits_clamp_that_arm_only_and_count():
     assert list(arms["ra"].moves[-1].values) == [13.0] * 6  # no limits on the right arm
     assert safety.clamp_counts["limit"] == 2
     assert grips["lg"].position == pytest.approx(0.0)  # grip 1.0 = closed, never limited
+
+
+async def test_a_tick_frozen_during_the_reads_stops_before_any_move():
+    from vla.controller.service import TickSchedule
+
+    limbs, arms, _, _ = _limbs()
+    now = [0.0]
+    schedule = TickSchedule(0.1, lambda: now[0], catch_up=False, max_late_s=2.0)
+    schedule.nominal()
+    read = arms["la"].get_joint_positions
+
+    async def frozen(*a, **k):
+        now[0] += 30.0
+        return await read(*a, **k)
+
+    arms["la"].get_joint_positions = frozen
+    with pytest.raises(RuntimeError, match="late"):
+        await limbs.command(np.array([1.0] * 6 + [0.0] + [11.0] * 6 + [1.0]), first=False, nominal=schedule.nominal)
+    assert arms["la"].moves == [] and arms["ra"].moves == []
