@@ -72,7 +72,7 @@ def _select_device(requested: str) -> str:
 # Policies whose modeling reads `config.dtype` when building the model, and whose configs
 # reject anything but float32/bfloat16. Every PreTrainedConfig inherits a `dtype` field
 # (default None), so hasattr() alone would also match act/diffusion/smolvla, which ignore it.
-_DTYPE_POLICIES = frozenset({"pi05", "cosmos3_edge", "cosmos3_nano"})
+_DTYPE_POLICIES = frozenset({"pi05", "cosmos3_edge", "cosmos3_nano", "xvla"})
 
 
 class LeRobotBackend:
@@ -170,8 +170,10 @@ class LeRobotBackend:
         if num_steps is None:
             return
         # smolvla calls it num_steps; diffusion, pi05 and cosmos3 num_inference_steps; evo1
-        # num_inference_timesteps.
-        fields = ("num_steps", "num_inference_steps", "num_inference_timesteps")
+        # num_inference_timesteps; xvla num_denoising_steps.
+        fields = (
+            "num_steps", "num_inference_steps", "num_inference_timesteps", "num_denoising_steps"
+        )
         field = next((f for f in fields if hasattr(cfg, f)), None)
         if field is None:
             raise ConfigError(
@@ -251,12 +253,13 @@ class LeRobotBackend:
         raw = getattr(cfg, "resize_imgs_with_padding", None)
         if raw is None or len(raw) != 2:
             return None
-        # lerobot calls `resize_with_pad(img, raw[1], raw[0])` against a
-        # `(img, height, width)` signature, so the configured pair is
-        # (width, height). Returning it verbatim would transpose every
-        # non-square checkpoint -- silently, since the only one in reach
-        # today is 512x512.
+        # smolvla calls `resize_with_pad(img, raw[1], raw[0])` against a
+        # `(img, height, width)` signature, so its pair is (width, height).
+        # xvla passes `*raw`, so its pair is already (height, width).
+        # Getting this wrong transposes every non-square checkpoint, silently.
         width, height = int(raw[0]), int(raw[1])
+        if cfg.type == "xvla":
+            width, height = height, width
         if width <= 0 or height <= 0:
             return None
         return [height, width]

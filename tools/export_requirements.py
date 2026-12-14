@@ -19,7 +19,7 @@ from pathlib import Path
 
 # Must match the extras in pyproject.toml and the file names in
 # vla/policy/installer.py's TYPE_FILES.
-TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot")
+TYPE_EXTRAS = ("smolvla", "evo1", "diffusion", "pi", "cosmos3", "groot", "xvla")
 
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _CPU_PIN = re.compile(r"==[^\s;]+\+cpu\b")
