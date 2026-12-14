@@ -119,3 +119,34 @@ def test_restart_anchors_the_next_nominal_at_now_without_counting_an_overrun():
     s.restart()
     assert s.nominal() == 5.0
     assert s.reanchors == 0
+
+
+def test_a_tick_later_than_max_late_s_raises_instead_of_reanchoring():
+    # The process froze (SIGSTOP, swap, a long GC pause): resuming would drive
+    # the arms from a stale chunk as if nothing happened.
+    clock = _Clock(0.0)
+    s = TickSchedule(0.1, clock, max_late_s=0.5)
+    s.nominal()
+    clock.now = 0.05
+    s.advance()
+    clock.now = 2.0  # tick 1's slot started at 0.1: 1.9 s late
+    with pytest.raises(RuntimeError, match=r"1\.90s late.*max 0\.50s"):
+        s.nominal()
+
+
+def test_a_tick_that_ends_later_than_max_late_s_raises():
+    clock = _Clock(0.0)
+    s = TickSchedule(0.1, clock, max_late_s=0.5)
+    s.nominal()
+    clock.now = 0.8  # 0.7 past tick 0's deadline
+    with pytest.raises(RuntimeError, match="late"):
+        s.advance()
+
+
+def test_a_tick_late_but_within_max_late_s_still_reanchors():
+    clock = _Clock(0.0)
+    s = TickSchedule(0.1, clock, max_late_s=0.5)
+    s.nominal()
+    clock.now = 0.45  # 0.35 past the deadline: over a period, under max_late_s
+    assert s.advance() == 0.0
+    assert s.reanchors == 1
