@@ -37,6 +37,29 @@ def test_requirement_lines_skip_comments_blank_and_continuations():
     assert er.requirement_lines(text) == ["torch==2.11.0", "numpy==2.2.6"]
 
 
+def test_requirement_lines_unpin_cpu_index_packages():
+    # lerobot pins torchcodec to the PyTorch CPU index; the installer's torch
+    # backend sends it to the CUDA index instead, which lacks that pin.
+    text = "torchcodec==0.17.0+cpu ; sys_platform == 'linux'\ntorch==2.11.0+cu128 ; sys_platform == 'linux'\n"
+    assert er.requirement_lines(text) == [
+        "torchcodec==0.11.* ; sys_platform == 'linux'",
+        "torch==2.11.0+cu128 ; sys_platform == 'linux'",
+    ]
+
+
+def test_other_cpu_index_pins_are_left_unversioned():
+    assert er.requirement_lines("foo==1.2+cpu ; sys_platform == 'linux'\n") == ["foo ; sys_platform == 'linux'"]
+
+
+def test_torchcodec_bound_matches_the_locked_torch():
+    import tomllib
+    from pathlib import Path
+
+    lock = tomllib.loads((Path(__file__).parents[1] / "uv.lock").read_text())
+    torches = {p["version"] for p in lock["package"] if p["name"] == "torch"}
+    assert torches and all(v.startswith(er.TORCHCODEC_FOR_TORCH[0] + ".") for v in torches), torches
+
+
 def test_checked_subtract_refuses_marker_mismatch():
     with pytest.raises(ValueError, match="smolvla: foo differs"):
         er.checked_subtract(["foo==1.0", "bar==2"], ["foo==1.0 ; sys_platform == 'linux'"], "smolvla")

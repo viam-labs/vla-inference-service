@@ -305,6 +305,7 @@ class FakeMotion:
     def __init__(self, poses):
         self.poses = dict(poses)
         self.commands = []
+        self.frames = []  # every reference frame get_pose / teleop_* was called with
         self.fail_get_pose = False
         self.follow = True  # False: teleop_move is recorded but the arm never moves
 
@@ -313,8 +314,8 @@ class FakeMotion:
 
         if self.fail_get_pose:
             raise RuntimeError("get_pose failed")
-        assert destination_frame == "world", destination_frame
-        return PoseInFrame(reference_frame="world", pose=self.poses[component_name])
+        self.frames.append(destination_frame)
+        return PoseInFrame(reference_frame=destination_frame, pose=self.poses[component_name])
 
     async def do_command(self, command, *, timeout=None, **kwargs):
         from google.protobuf import json_format
@@ -324,11 +325,11 @@ class FakeMotion:
         self.commands.append(dict(command))
         if "teleop_start" in command:
             req = json_format.Parse(command["teleop_start"], MoveRequest())
-            assert req.destination.reference_frame == "world"
+            self.frames.append(req.destination.reference_frame)
             return {"teleop_start": True}
         if "teleop_move" in command:
             pif = json_format.Parse(command["teleop_move"], PoseInFrame())
-            assert pif.reference_frame == "world"
+            self.frames.append(pif.reference_frame)
             if self.follow:
                 self.poses[command["component_name"]] = pif.pose
             return {"teleop_move": True}
