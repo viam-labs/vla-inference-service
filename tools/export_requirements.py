@@ -49,11 +49,9 @@ def requirement_lines(text: str) -> list[str]:
 
 
 def _unpin_cpu(line: str) -> str:
-    if not _CPU_PIN.search(line):
-        return line
-    line = _CPU_PIN.sub("", line)
-    if package_name(line) == "torchcodec":
-        line = re.sub(r"^torchcodec", "torchcodec" + TORCHCODEC_FOR_TORCH[1], line)
+    line, n = _CPU_PIN.subn("", line)
+    if n and package_name(line) == "torchcodec":
+        line = line.replace("torchcodec", "torchcodec" + TORCHCODEC_FOR_TORCH[1], 1)
     return line
 
 
