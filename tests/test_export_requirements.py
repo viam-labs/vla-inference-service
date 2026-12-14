@@ -42,9 +42,22 @@ def test_requirement_lines_unpin_cpu_index_packages():
     # backend sends it to the CUDA index instead, which lacks that pin.
     text = "torchcodec==0.17.0+cpu ; sys_platform == 'linux'\ntorch==2.11.0+cu128 ; sys_platform == 'linux'\n"
     assert er.requirement_lines(text) == [
-        "torchcodec ; sys_platform == 'linux'",
+        "torchcodec==0.11.* ; sys_platform == 'linux'",
         "torch==2.11.0+cu128 ; sys_platform == 'linux'",
     ]
+
+
+def test_other_cpu_index_pins_are_left_unversioned():
+    assert er.requirement_lines("foo==1.2+cpu ; sys_platform == 'linux'\n") == ["foo ; sys_platform == 'linux'"]
+
+
+def test_torchcodec_bound_matches_the_locked_torch():
+    import tomllib
+    from pathlib import Path
+
+    lock = tomllib.loads((Path(__file__).parents[1] / "uv.lock").read_text())
+    torches = {p["version"] for p in lock["package"] if p["name"] == "torch"}
+    assert torches and all(v.startswith(er.TORCHCODEC_FOR_TORCH[0] + ".") for v in torches), torches
 
 
 def test_checked_subtract_refuses_marker_mismatch():
