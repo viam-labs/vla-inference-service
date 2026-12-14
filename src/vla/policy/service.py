@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+import weakref
 from typing import Any, Callable, ClassVar, Mapping, Self, Sequence
 
 import numpy as np
@@ -23,6 +25,31 @@ from .lerobot_backend import LeRobotBackend
 from .resolver import resolve_checkpoint
 
 LOGGER = logging.getLogger(__name__)
+
+# One checkpoint load (+ warmup) or inference at a time per process. transformers'
+# from_pretrained(dtype=...) flips torch's process-global default dtype for the
+# duration of the load, so anything else running torch meanwhile -- another load
+# (ACT next to a bf16 GR00T) or another policy's inference -- builds tensors in the
+# wrong dtype. A threading.Lock taken inside the worker thread, not an asyncio.Lock
+# around the await: a cancelled load's thread keeps running, and the lock must stay
+# held until that thread really finishes.
+# ponytail: one lock for loads and inferences; policies on one device rarely gain
+# from overlapping, a readers-writer lock if two controllers ever need to.
+_LOAD_LOCK = threading.Lock()
+
+# Loads queue here for their turn before their load_timeout_s starts, so waiting
+# behind another policy's load never times one out. Per event loop: an
+# asyncio.Lock binds to the first loop that waits on it.
+_LOAD_QUEUES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _load_queue() -> asyncio.Lock:
+    return _LOAD_QUEUES.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
+def _predict(backend: Any, *args: Any) -> Any:
+    with _LOAD_LOCK:
+        return backend.predict_chunk(*args)
 
 
 def _require_dict(value: Any, field_name: str) -> dict[str, Any]:
@@ -104,7 +131,21 @@ class VLAPolicy(Generic, EasyResource):
         cfg = self._cfg
         assert cfg is not None
         try:
-            await asyncio.wait_for(self._resolve_and_load(cfg, backend), timeout=cfg.load_timeout_s)
+            checkpoint = await asyncio.wait_for(self._resolve(cfg), timeout=cfg.load_timeout_s)
+            queue = _load_queue()
+            if queue.locked():
+                LOGGER.info("waiting for another policy's load to finish")
+            async with queue:
+                # Set once this task stops waiting (cancel, close, load_timeout_s), so a
+                # thread still queued on _LOAD_LOCK skips a load nobody will use.
+                abandoned = threading.Event()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._load_and_warmup, backend, checkpoint, cfg, abandoned),
+                        timeout=cfg.load_timeout_s,
+                    )
+                finally:
+                    abandoned.set()
             self._state = "ready"
             LOGGER.info("policy ready: %s", backend.specs)
         except asyncio.TimeoutError:
@@ -132,25 +173,33 @@ class VLAPolicy(Generic, EasyResource):
             self._error = f"internal error ({type(exc).__name__}): {exc}"
             LOGGER.exception("policy load failed with an unexpected error")
 
-    async def _resolve_and_load(self, cfg: PolicyConfig, backend: Any) -> None:
-        """The part of `_load` bounded by `cfg.load_timeout_s`."""
+    async def _resolve(self, cfg: PolicyConfig) -> Any:
+        """Download and install: bounded by `cfg.load_timeout_s`, in parallel with other services."""
         checkpoint = await asyncio.to_thread(resolve_checkpoint, cfg)
         # Torch, LeRobot and this checkpoint type's extras, on first load only.
         # Awaited directly, not via to_thread: cancelling this task (reconfigure,
         # close, load_timeout_s) must reach the uv subprocess.
         await ensure_installed_for_checkpoint(checkpoint)
-        rtc = cfg.rtc if cfg.rtc.enabled else None
-        await asyncio.to_thread(
-            backend.load,
-            checkpoint,
-            device=cfg.device,
-            dtype=cfg.dtype,
-            rtc=rtc,
-            unused_image_features=frozenset(cfg.unused_image_features),
-            num_steps=cfg.num_steps,
-        )
-        for _ in range(cfg.warmup_inferences):
-            await asyncio.to_thread(self._warmup_once, backend)
+        return checkpoint
+
+    def _load_and_warmup(
+        self, backend: Any, checkpoint: Any, cfg: PolicyConfig, abandoned: threading.Event
+    ) -> None:
+        with _LOAD_LOCK:
+            if abandoned.is_set():
+                return
+            backend.load(
+                checkpoint,
+                device=cfg.device,
+                dtype=cfg.dtype,
+                rtc=cfg.rtc if cfg.rtc.enabled else None,
+                unused_image_features=frozenset(cfg.unused_image_features),
+                num_steps=cfg.num_steps,
+            )
+            for _ in range(cfg.warmup_inferences):
+                if abandoned.is_set():
+                    return
+                self._warmup_once(backend)
 
     def _warmup_once(self, backend: Any) -> None:
         """Run one throwaway inference so the first real call is not an outlier.
@@ -385,7 +434,7 @@ class VLAPolicy(Generic, EasyResource):
         async with self._infer_lock:
             started = time.perf_counter()
             actions, raw = await asyncio.to_thread(
-                backend.predict_chunk, images, state, task, rtc_kwargs
+                _predict, backend, images, state, task, rtc_kwargs
             )
             compute = time.perf_counter() - started
 

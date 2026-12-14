@@ -190,6 +190,82 @@ async def test_close_cancels_in_flight_load_without_waiting_for_it(tmp_path):
     release.set()  # let the orphaned thread finish so it doesn't leak into other tests
 
 
+async def test_loads_of_different_services_never_overlap(tmp_path):
+    """Load + warmup is serialized process-wide: transformers flips torch's
+    global default dtype during from_pretrained, so two services loading at
+    once (ACT next to a bf16 GR00T) would build one model in the other's dtype."""
+    _make_checkpoint(tmp_path)
+    inside = []
+    overlaps = []
+
+    class RecordingBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            inside.append(self)
+            if len(inside) > 1:
+                overlaps.append(len(inside))
+            time.sleep(0.05)
+            super().load(*a, **k)
+
+        def predict_chunk(self, *a, **k):
+            if len(inside) > 1:
+                overlaps.append(len(inside))
+            out = super().predict_chunk(*a, **k)
+            if self.call_count == 2:  # default warmup_inferences
+                inside.remove(self)
+            return out
+
+    svcs = [VLAPolicy(f"p{i}") for i in range(3)]
+    for svc in svcs:
+        svc._backend_factory = RecordingBackend
+        svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.gather(*(svc.await_ready() for svc in svcs))
+    assert overlaps == []
+
+
+async def test_inference_waits_while_another_service_loads(tmp_path):
+    """A load flips torch's global default dtype, so a ready policy's inference must not run meanwhile."""
+    ready = await _ready_service(tmp_path, action_dim=6, n_action_steps=50)
+    loading, release = threading.Event(), threading.Event()
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            loading.set()
+            release.wait(timeout=5)
+            super().load(*a, **k)
+
+    other = VLAPolicy("other")
+    other._backend_factory = SlowBackend
+    other.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.to_thread(loading.wait, 5)
+    infer = asyncio.create_task(ready.do_command({
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(np.zeros((224, 224, 3), dtype=np.uint8))},
+        "state": encode_vector(np.zeros(6, dtype=np.float32)),
+    }))
+    await asyncio.sleep(0.1)
+    assert not infer.done(), "inference ran during another service's load"
+    release.set()
+    await infer
+    await other.await_ready()
+
+
+async def test_waiting_for_another_load_does_not_count_toward_load_timeout(tmp_path):
+    _make_checkpoint(tmp_path)
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            time.sleep(0.3)
+            super().load(*a, **k)
+
+    first, second = VLAPolicy("first"), VLAPolicy("second")
+    first._backend_factory = SlowBackend
+    second._backend_factory = FakePolicyBackend
+    first.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.sleep(0.05)  # first holds the turn
+    second.reconfigure(_config({"model_path": str(tmp_path), "load_timeout_s": 0.2}), {})
+    await asyncio.gather(first.await_ready(), second.await_ready())
+
+
 async def test_close_after_ready_is_safe(tmp_path):
     svc = await _ready_service(tmp_path)
     await svc.close()  # must not raise
