@@ -4,7 +4,7 @@ Row layout, state and action alike, with L limbs in config order:
 
     [limb 0: x y z r00 r01 r02 r10 r11 r12] ... [limb L-1: same] [grip 0 ... grip L-1]
 
-Each pose is the limb's `frame` component in the world frame: position in mm,
+Each pose is the limb's `frame` component in its `reference_frame` (default world): position in mm,
 then the first two ROWS of its rotation matrix (pose.py's delta-ee state
 layout). Each grip is normalized closure, 0 = open (gripper.py's convention).
 The grips go last so the reference buffer interpolates the 9L pose columns and
@@ -36,7 +36,7 @@ with the measured one and raises `SafetyError` once it leads by more than
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from google.protobuf import json_format
@@ -48,8 +48,6 @@ from .gripper import GripperAdapter, GripperWriter
 from .observation import pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_delta, state_rotation
 from .safety import CartesianSafetyLayer, SafetyError
-
-WORLD = "world"
 
 
 def pose_proto(state: np.ndarray) -> Pose:
@@ -111,7 +109,7 @@ class Limbs:
 
     async def _poses(self) -> list[np.ndarray]:
         pifs = await asyncio.gather(
-            *(_bounded(self._motion.get_pose(l.frame, WORLD), self._rpc_s, f"motion.get_pose({l.frame!r})")
+            *(_bounded(self._motion.get_pose(l.frame, l.reference_frame), self._rpc_s, f"motion.get_pose({l.frame!r})")
               for l in self._limbs)
         )
         return [pose_state_from_proto(p.pose) for p in pifs]
@@ -130,7 +128,7 @@ class Limbs:
             request = MoveRequest(
                 name=self._motion_name,
                 component_name=limb.frame,
-                destination=PoseInFrame(reference_frame=WORLD, pose=pose_proto(pose)),
+                destination=PoseInFrame(reference_frame=limb.reference_frame, pose=pose_proto(pose)),
             )
             await _bounded(
                 self._motion.do_command({"teleop_start": json_format.MessageToJson(request)}),
@@ -139,8 +137,11 @@ class Limbs:
         self._last = None
         self._started = True
 
-    async def command(self, action: np.ndarray, *, first: bool) -> bool:
-        """Clamp and stream one row. Returns whether any limb's step was clamped."""
+    async def command(self, action: np.ndarray, *, first: bool, nominal: Callable[[], float] | None = None) -> bool:
+        """Clamp and stream one row. Returns whether any limb's step was clamped.
+
+        `nominal` is the tick's TickSchedule.nominal, asked after the pose reads and before any write: a tick
+        frozen during the reads stops there instead of sending a move from a stale chunk."""
         row = np.asarray(action, dtype=np.float64)
         if row.shape != (self.width,):
             raise SafetyError(f"an ee-pose action must have {self.width} dimensions, got shape {row.shape}")
@@ -175,6 +176,8 @@ class Limbs:
                         "(check the motion service's teleop_status)"
                     )
 
+        if nominal is not None:
+            nominal()
         counts = self._safety.clamp_counts
         before = sum(counts.values())
         commanded = [state_compose(ref, self._safety.apply(state_delta(ref, tgt))) for ref, tgt in zip(refs, targets)]
@@ -187,7 +190,7 @@ class Limbs:
                 _bounded(
                     self._motion.do_command({
                         "teleop_move": json_format.MessageToJson(
-                            PoseInFrame(reference_frame=WORLD, pose=pose_proto(pose))
+                            PoseInFrame(reference_frame=limb.reference_frame, pose=pose_proto(pose))
                         ),
                         "component_name": limb.frame,
                     }),

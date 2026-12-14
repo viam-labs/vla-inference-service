@@ -71,8 +71,8 @@ The two settings most likely to bite you are `state_units`/`action_units` (see
 | `model_revision` | string | `"main"` | Hub revision/tag/commit SHA. Ignored for `model_path`. |
 | `hf_token_env` | string | — | The **name** of an environment variable holding a Hugging Face token — never the token itself. Machine configs are readable by anyone with fleet access. |
 | `device` | `auto` \| `cuda` \| `mps` \| `cpu` | `"auto"` | `auto` tries cuda → mps → cpu, first available. Covers all three deployment targets with no per-machine edits. |
-| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `cosmos3_edge`, `cosmos3_nano` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
-| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05 and cosmos3_edge, or `num_inference_timesteps` for evo1. For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
+| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `cosmos3_edge`, `cosmos3_nano`, `groot`, `xvla` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
+| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05 and cosmos3_edge, or `num_inference_timesteps` for evo1 and groot (GR00T N1.7 ships `4`), or `num_denoising_steps` for xvla (ships `10`). For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
 | `warmup_inferences` | integer, 0–100 | `2` | Throwaway inferences run on synthetic input at load, before `status` reports `ready`. First-call latency on a cold GPU is often several times steady-state. |
 | `load_timeout_s` | number, 0.001–86400 | `1800` | Bounds checkpoint-resolve + install, and then load + warmup once no other policy in the module is loading (waiting for that turn is not counted). A hang (stuck download, wedged deserialize) becomes `state: failed` with a message instead of `loading` forever. |
 | `rtc.enabled` | boolean | `false` | Enables the RTC processor on the policy, if the checkpoint supports it (ignored with a logged warning otherwise). |
@@ -201,8 +201,8 @@ config, `1` when it has none). Diffusion checkpoints are typically trained with 
 [`infer`](#infer).
 
 `preprocess_image_size` is `(height, width)` — the size the policy's own preprocessing
-resizes every frame to before the encoder (smolvla's `resize_imgs_with_padding`, which the
-checkpoint stores as `(width, height)` and this field transposes). `null` when the policy
+resizes every frame to before the encoder (`resize_imgs_with_padding`: smolvla stores it as
+`(width, height)` and this field transposes it; xvla stores `(height, width)` already). `null` when the policy
 does no resize of its own. The controller puts frames on the wire at this size rather than
 the declared `input_features` shape; see
 [wire resolution](#wire-resolution-what-the-policy-consumes-not-what-it-declares).
@@ -274,6 +274,17 @@ other spacing silently changes what it sees. A list of the wrong length is an er
 For `n_obs_steps == 1` the request format is unchanged (a one-element list is also accepted).
 
 `pi05` and `cosmos3_edge` are also supported (the `lerobot` extra includes `pi` and `cosmos3`); set `dtype: "bfloat16"` on MPS.
+
+GR00T N1.7 (`groot`, from the `groot` extra) is supported, with two downloads the checkpoint does
+not carry. Loading builds the model from its base, `nvidia/GR00T-N1.7-3B` (about 6 GB, not gated),
+before applying the fine-tuned weights. Its processor loads the tokenizer and image processors from
+`nvidia/Cosmos-Reason2-2B`, which is gated on Hugging Face: accept its license with the account
+whose token the machine uses, and give the module that token as `HF_TOKEN` in its `env`
+(`hf_token_env` covers only the checkpoint download).
+
+X-VLA (`xvla`, from the `xvla` extra) is supported. A checkpoint saved by older LeRobot names its
+tokenizer (`facebook/bart-large`) rather than carrying it, so the first load downloads it from
+the Hub.
 
 Diffusion (`policy_type: "diffusion"`) is supported; the module's `lerobot` extra installs
 `diffusers` for it.
@@ -370,14 +381,14 @@ backoff for up to `policy_ready_timeout_s`.
 | `starvation_grace_ticks` | integer | `3` | How many consecutive bad ticks the loop tolerates before halting. Counts consecutive tick *failures* (when `stop_on_error` is `false`) and, under `delta-ee`, consecutive `move_to_position` refusals. Waiting for a chunk is never fatal and never counted here; see `starved_ticks`. |
 | `policy_ready_timeout_s` | integer | `600` | How long, in the background, `start` waits for a cold policy before giving up. |
 | `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Raise it for a slow policy. |
-| `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. |
+| `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
 | `state_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit of the state vector sent to the policy. `"normalized"` is not yet supported — see [Limitations](#limitations). Under `delta-ee` this is per-segment; see [Units](#units). |
 | `action_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit the policy's action is expressed in. Per-segment under `delta-ee`. |
 | `image_encoding` | `jpeg` \| `png` \| `raw` | `"jpeg"` | A debugging knob (JPEG artifacts vs. the training distribution), not a tuning one. |
 | `jpeg_quality` | integer, 0–100 | `90` | |
 | `image_fit` | `pad` \| `stretch_bicubic` | `"pad"`, or `"stretch_bicubic"` under `delta-ee` | How a camera frame is resized onto the wire `(h, w)` — `specs.preprocess_image_size` when the policy reports one, else the checkpoint's declared shape — whenever the frame's shape differs from it. See below. |
 | `arm_move_extra` | object | `{"wait": false, "waitAtEnd": false, "interpolate": false}` | The `extra` struct sent with every `move_to_joint_positions`. Replaces the default wholesale; `{}` sends nothing. See [Arm writes do not wait for settle](#arm-writes-do-not-wait-for-settle). |
-| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
+| `arm_write` | `setpoint` \| `stream` | `"setpoint"` | `joints` only, one arm or `limbs`. `"stream"` feeds the arm's servo mode at `stream_hz` instead of one setpoint per tick — see [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_hz` | number | `100.0` | `arm_write: "stream"` only. Must be ≥ `fps` — interpolation needs at least one point per tick. Rounded to a whole number of points per tick, so the actual rate is that count × `fps`, not `stream_hz` itself — `100` at `fps: 30` runs at 90 Hz. |
 | `stream_lead_s` | number, 0–1 | `0` | `arm_write: "stream"` only. How far ahead of its stamp each streamed point is sampled, to cover the servo's response time. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
 | `stream_interp` | `linear` \| `cubic` | `"cubic"` | `arm_write: "stream"` only. How each tick is densified: `"cubic"` keeps velocity continuous across knots; `"linear"` steps velocity at each one. See [Smooth servo streaming](#smooth-servo-streaming-arm_write-stream). |
@@ -394,7 +405,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | `ee-pose` only. One object per limb: `name`, `arm`, `frame` (the component whose world pose is read and commanded), and a `do_command` `gripper` block. See [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, optional `joint_limits_degs` (one `[min, max]` per arm joint, degrees), no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -452,6 +463,55 @@ by planning there, and check `measured_fps` against `fps` before trusting the re
 Because the action is relative, the next tick simply recomposes from the measured pose,
 so a refusal is logged and the tick skipped. Consecutive refusals are bounded by
 `starvation_grace_ticks`, so a genuinely stuck arm still halts.
+
+#### Several arms under `joints`
+
+For a checkpoint trained on several arms at once (the converter's multi-arm `joints` layout, for instance an
+ALOHA bimanual ACT), give `limbs` instead of `arm` and `gripper`:
+
+```json
+{
+  "action_space": "joints",
+  "policy_service": "vla-policy",
+  "cameras": { "observation.images.top": "cam-top" },
+  "limbs": [
+    { "name": "left",  "arm": "left-arm",  "gripper": { "name": "left-gripper",  "open_value": 100.0, "closed_value": 0.0 } },
+    { "name": "right", "arm": "right-arm", "gripper": { "name": "right-gripper", "open_value": 100.0, "closed_value": 0.0 } }
+  ],
+  "fps": 50.0
+}
+```
+
+State and action rows are the limbs in config order, each limb its arm's joints (degrees, Viam order) followed by
+its grip (normalized closure, `0` = open): `[left joints..., left grip, right joints..., right grip]`. Two six-joint
+arms give 14 columns. The joint count per arm is read from the arm at start. Every arm is checked and clamped
+against its own measured joints by one safety layer (`status.clamp_counts` counts across all of them), and all
+arms and grippers are written each tick.
+
+Each limb may carry its own `joint_limits_degs`: one `[min, max]` pair (degrees) per joint of that arm, grip excluded
+(for example `"joint_limits_degs": [[-170, 170], [-120, 120], ...]` on a limb). Every tick that arm's joints are
+clamped into them, counted under `clamp_counts.limit`. Start is refused before any motion if a limb's list is not as
+long as its arm's joint count, or if the arm starts outside its limits (the clamp would otherwise jump it back in
+one tick, past `max_joint_delta_degs`). The top-level `safety.joint_limits_degs` is refused with `limbs` (it is indexed by one
+arm's vector), and `limbs[].joint_limits_degs` is refused under `ee-pose`.
+
+`arm_write: "stream"` streams joints as it does for one arm (grips are written when the tick is commanded, as
+under `ee-pose`, not held until the arm reaches that row): each arm gets its own trajectory stream over
+`move_through_joint_positions_streamed`, every stream is half-closed before the arms are stopped, and
+`status.stream_points_sent` counts across all of them. Use it when a driver's `move_to_joint_positions` waits for
+the arm to settle, as Viam drivers do, so writes would otherwise eat the tick.
+
+Start is refused before any motion when:
+
+- an arm or gripper cannot be read;
+- the policy's `state_dim` or `action_dim` is not the width the arms give;
+- the checkpoint's `state_names` (from `meta/info.json`, as `component.joint_n` / `component.position`) do not
+  name the same components, in the same order, as the limbs. A checkpoint without `state_names` skips this check
+  (with a warning), so swapped limbs of equal width would drive the wrong arms. Order `limbs` as the arms were passed to training
+  (`--arms`), each gripper with its arm.
+
+`smooth_rows` defaults to 0 here and a non-zero value is refused: smoothing would overshoot the interleaved grip
+columns. A failure while running, a hung read included, stops every arm (there is no `starvation_grace_ticks` tolerance for reads). `state_joint_indices` and the single-arm `gripper` block do not apply.
 
 ### `image_fit`
 
@@ -967,7 +1027,7 @@ asked for.
 ### `action_space: "ee-pose"`
 
 `"ee-pose"` runs a checkpoint that observes and emits **absolute end-effector poses** for
-one or more limbs, in the world frame. State and action rows have the same layout, with `L`
+one or more limbs, each in its `reference_frame` (default `world`). State and action rows have the same layout, with `L`
 limbs in config order:
 
 | | dims | layout |
@@ -977,9 +1037,13 @@ limbs in config order:
 
 So the policy's state and action are both `10 * L` dimensions; a policy that declares anything
 else is refused before any motion. Poses are read with the motion service's
-`get_pose(frame, "world")`; poses are streamed with its `teleop_start` / `teleop_move` /
+`get_pose(frame, reference_frame)`; poses are streamed with its `teleop_start` / `teleop_move` /
 `teleop_stop` DoCommands (RDK 1.17+), so one pipeline plans all limbs jointly. Each limb's
 gripper is a `do_command` gripper, written alongside the pose.
+
+A lerobot-training `ee` checkpoint is in each arm's base frame, so set
+`reference_frame: "<arm>_origin"` on each limb (for example `"left-arm_origin"`); the limb's `frame`
+must sit at zero offset from the arm's end, so its pose there equals the arm's `EndPosition`.
 
 ```json
 {
