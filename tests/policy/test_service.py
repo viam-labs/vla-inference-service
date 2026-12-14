@@ -222,6 +222,50 @@ async def test_loads_of_different_services_never_overlap(tmp_path):
     assert overlaps == []
 
 
+async def test_inference_waits_while_another_service_loads(tmp_path):
+    """A load flips torch's global default dtype, so a ready policy's inference must not run meanwhile."""
+    ready = await _ready_service(tmp_path, action_dim=6, n_action_steps=50)
+    loading, release = threading.Event(), threading.Event()
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            loading.set()
+            release.wait(timeout=5)
+            super().load(*a, **k)
+
+    other = VLAPolicy("other")
+    other._backend_factory = SlowBackend
+    other.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.to_thread(loading.wait, 5)
+    infer = asyncio.create_task(ready.do_command({
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(np.zeros((224, 224, 3), dtype=np.uint8))},
+        "state": encode_vector(np.zeros(6, dtype=np.float32)),
+    }))
+    await asyncio.sleep(0.1)
+    assert not infer.done(), "inference ran during another service's load"
+    release.set()
+    await infer
+    await other.await_ready()
+
+
+async def test_waiting_for_another_load_does_not_count_toward_load_timeout(tmp_path):
+    _make_checkpoint(tmp_path)
+
+    class SlowBackend(FakePolicyBackend):
+        def load(self, *a, **k):
+            time.sleep(0.3)
+            super().load(*a, **k)
+
+    first, second = VLAPolicy("first"), VLAPolicy("second")
+    first._backend_factory = SlowBackend
+    second._backend_factory = FakePolicyBackend
+    first.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await asyncio.sleep(0.05)  # first holds the turn
+    second.reconfigure(_config({"model_path": str(tmp_path), "load_timeout_s": 0.2}), {})
+    await asyncio.gather(first.await_ready(), second.await_ready())
+
+
 async def test_close_after_ready_is_safe(tmp_path):
     svc = await _ready_service(tmp_path)
     await svc.close()  # must not raise
