@@ -800,15 +800,12 @@ open while the servo reaches 100), but a large one means the configured
 endpoints do not describe this driver's scale at all.
 
 > **Gripper writes don't hold up the arm.** The controller sends each write from
-> a background task and never waits for it in the control loop. For `percent_open`
-> it is fire and forget: each value goes out the moment it comes due, without
-> waiting for an earlier `set_percent_open` to return, so a driver that blocks until
-> the jaws settle gets the newest target at once. For `do_command`, writes go one at
-> a time and a value that comes due while one is in flight replaces any still
-> waiting (latest wins), so the xarm `set` above (blocking up to 10 seconds, with no
-> way to opt out) delays later gripper changes but never the arm's ticks. Each write
-> is still bounded by `rpc_timeout_s`, and a failed or timed-out write stops the run
-> on the next tick: for the xarm, set `rpc_timeout_s` above its settle time (12).
+> a background task and never waits for it in the control loop: up to three at once
+> for `percent_open`, one for `do_command`. When that many are running, the newest
+> value waits and replaces any older one still waiting; a value equal to the last
+> one sent is skipped. Each write is bounded by `rpc_timeout_s`, and a failed or
+> timed-out write stops the run on the next tick: for the xarm, whose `set` blocks
+> up to 10 seconds, set `rpc_timeout_s` above its settle time (12).
 
 **`none`** — no gripper channel.
 

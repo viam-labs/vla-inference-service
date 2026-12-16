@@ -175,8 +175,7 @@ class PercentOpenGripper(GripperAdapter):
     per-driver ``open_value``/``closed_value``.
 
     ``set_percent_open`` may block until the jaws settle, like open/grab.
-    The tick loop writes through `GripperWriter`, fire and forget: each
-    target is sent at once and the tick never waits for the call to return.
+    The tick loop writes through `GripperWriter`, which never makes it wait.
 
     viam-server falls back to Grab/Open for ``SetPercentOpen`` on a gripper
     that does not implement it, but ``GetPercentOpen`` has no fallback. The
@@ -385,23 +384,22 @@ class GripperWriter:
     may, as may viam:ufactory:gripper's DoCommand ``set``, up to ~10 s) would
     stall every arm write behind it if the control tick awaited the write.
 
-    - ``percent_open``: fire and forget. Every value is sent the moment it is
-      submitted, without waiting for an earlier ``SetPercentOpen`` to return;
-      the driver gets the newest target at once.
-    - ``do_command``: one write in flight, and a value that arrives meanwhile
-      replaces the waiting one (latest wins). DoCommand drivers were written
-      for one call at a time, so they keep it.
+    A value is sent at once while fewer than ``max_in_flight`` writes are
+    running (3 for ``percent_open``, 1 for ``do_command``, whose drivers expect
+    one call at a time); otherwise it waits, and a newer value replaces it
+    (latest wins). A value equal to the last one sent is skipped. The cap keeps
+    a driver that queues its moves from building a backlog of stale targets.
 
-    Each write is still bounded by ``timeout_s`` in its task, and a failed or
-    timed-out write is raised by the next `submit` or `check`, so it stays
-    fatal to the run.
+    Each write is bounded by ``timeout_s``, and a failed or timed-out write is
+    raised by the next `submit` or `check`, so it stays fatal to the run.
     """
 
     def __init__(self, gripper: GripperAdapter, timeout_s: float) -> None:
         self._gripper = gripper
         self._timeout_s = timeout_s
-        self._fire_and_forget = isinstance(gripper, PercentOpenGripper)
+        self._max_in_flight = 3 if isinstance(gripper, PercentOpenGripper) else 1
         self._pending: float | None = None
+        self._last_sent: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._error: BaseException | None = None
 
@@ -413,20 +411,28 @@ class GripperWriter:
 
     async def submit(self, value: float) -> None:
         self.check()
-        if self._fire_and_forget:
-            self._spawn(self._send(value))
-        else:
-            self._pending = value
-            if all(task.done() for task in self._tasks):
-                self._spawn(self._run())
+        self._pending = value
+        self._pump()
         # One yield lets the writer send its RPC now, in this tick, right
         # after the arm move, rather than after the tick's pacing sleep.
         await asyncio.sleep(0)
 
-    def _spawn(self, coro) -> None:
-        task = asyncio.create_task(coro)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+    def _pump(self) -> None:
+        if self._pending is None or self._error is not None:
+            return
+        if self._pending == self._last_sent:
+            self._pending = None
+            return
+        if len(self._tasks) < self._max_in_flight:
+            value, self._pending = self._pending, None
+            self._last_sent = value
+            task = asyncio.create_task(self._send(value))
+            self._tasks.add(task)
+            task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        self._pump()
 
     async def _send(self, value: float) -> None:
         try:
@@ -438,15 +444,11 @@ class GripperWriter:
         except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
             self._error = self._error or exc
 
-    async def _run(self) -> None:
-        while self._pending is not None and self._error is None:
-            value, self._pending = self._pending, None
-            await self._send(value)
-
     def drop(self) -> None:
         """Forget a pending value and error and cancel in-flight writes: a
         stale change must not fire after a stop, an error or a reconfigure."""
         self._pending = None
+        self._last_sent = None
         self._error = None
         for task in self._tasks:
             task.cancel()

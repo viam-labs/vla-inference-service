@@ -238,9 +238,9 @@ async def test_percent_open_other_grpc_errors_propagate_unchanged():
         await _pct(Unavailable()).read()
 
 
-async def test_percent_open_writes_are_fire_and_forget():
-    """set_percent_open may block until the jaws settle. Each submit sends its
-    value at once, without waiting on the call before it."""
+async def test_percent_open_sends_up_to_three_writes_then_the_newest():
+    """set_percent_open may block until the jaws settle. Up to three writes go
+    out without waiting on each other; past that, the newest value waits."""
     release = asyncio.Event()
 
     class Slow(FakePercentOpenGripper):
@@ -250,18 +250,27 @@ async def test_percent_open_writes_are_fire_and_forget():
 
     g = Slow()
     writer = GripperWriter(_pct(g), timeout_s=5.0)
-    for value in (0.0, 0.2, 0.4, 0.6):
+    for value in (0.0, 0.2, 0.4, 0.6, 0.8):
         await asyncio.wait_for(writer.submit(value), 0.1)  # never waits on the write
-    # All four are on the wire while the first is still blocked (inverted).
-    assert g.calls == [("set", 1.0), ("set", pytest.approx(0.8)),
-                       ("set", pytest.approx(0.6)), ("set", pytest.approx(0.4))]
+    # Three on the wire (inverted); 0.6 was replaced by 0.8 while waiting.
+    assert g.calls == [("set", 1.0), ("set", pytest.approx(0.8)), ("set", pytest.approx(0.6))]
     release.set()
     for _ in range(5):
         await asyncio.sleep(0)
     writer.check()
+    assert g.calls[3:] == [("set", pytest.approx(0.2))]
 
 
-async def test_a_failed_fire_and_forget_write_is_raised_by_the_next_submit():
+async def test_a_value_equal_to_the_last_one_sent_is_skipped():
+    g = FakePercentOpenGripper()
+    writer = GripperWriter(_pct(g), timeout_s=5.0)
+    for value in (0.5, 0.5, 0.5, 0.7, 0.7):
+        await writer.submit(value)
+        await asyncio.sleep(0)
+    assert g.calls == [("set", pytest.approx(0.5)), ("set", pytest.approx(0.3))]
+
+
+async def test_a_failed_background_write_is_raised_by_the_next_submit():
     class Broken(FakePercentOpenGripper):
         async def set_percent_open(self, percent_open, **kw):
             raise GRPCError(Status.UNAVAILABLE, "down")
@@ -274,14 +283,16 @@ async def test_a_failed_fire_and_forget_write_is_raised_by_the_next_submit():
 
 
 async def test_drop_cancels_every_in_flight_percent_open_write():
+    tasks = []
+
     class Hang(FakePercentOpenGripper):
         async def set_percent_open(self, percent_open, **kw):
+            tasks.append(asyncio.current_task())
             await asyncio.Event().wait()
 
     writer = GripperWriter(_pct(Hang()), timeout_s=5.0)
     for value in (0.1, 0.2):
         await writer.submit(value)
-    tasks = list(writer._tasks)
     assert len(tasks) == 2
     writer.drop()
     await asyncio.sleep(0)
