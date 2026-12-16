@@ -15,6 +15,7 @@ import numpy as np
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError
 from viam.components.arm import Arm
+from viam.proto.component.gripper import GetPropertiesResponse
 
 
 def default_pose(x=305.4, y=-12.75, z=231.9, o_x=0.0139, o_y=-0.0271, o_z=-0.9995, theta=41.7):
@@ -292,6 +293,44 @@ class FakeDoCommandGripper:
             self.position = command["set"]
             return {self.read_key: self.position}
         raise AssertionError(f"unexpected command {command!r}")
+
+
+class FakePercentOpenGripper:
+    """A gripper implementing the typed API's SetPercentOpen/GetPercentOpen.
+
+    `percent_open` is on Viam's scale (0.0 = fully closed, 1.0 = fully open),
+    the opposite of the controller's channel, and is untyped and echoed back
+    like `FakeDoCommandGripper.position`, so a bad payload reaches the caller
+    unchanged. `unimplemented=True` raises what viam-server sends for a
+    gripper module that predates the three RPCs; `supported` is what
+    GetProperties reports as `percent_open_supported`. `calls` records each call in
+    order as `("properties",)`, `("get",)` or `("set", value)`.
+    """
+
+    def __init__(self, percent_open=1.0, unimplemented=False, supported=True):
+        self.percent_open = percent_open
+        self.unimplemented = unimplemented
+        self.supported = supported
+        self.calls = []
+
+    async def get_properties(self, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("properties",))
+        self._check("GetProperties")
+        return GetPropertiesResponse(percent_open_supported=self.supported)
+
+    def _check(self, method):
+        if self.unimplemented:
+            raise GRPCError(Status.UNIMPLEMENTED, f"{method} unimplemented")
+
+    async def get_percent_open(self, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("get",))
+        self._check("GetPercentOpen")
+        return self.percent_open
+
+    async def set_percent_open(self, percent_open, *, extra=None, timeout=None, **kwargs):
+        self.calls.append(("set", percent_open))
+        self._check("SetPercentOpen")
+        self.percent_open = percent_open
 
 
 class FakeMotion:

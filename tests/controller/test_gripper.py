@@ -1,14 +1,19 @@
+import asyncio
 import re
 
 import pytest
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
+from viam.errors import MethodNotImplementedError
 
 from vla.config_util import VLAError
 from vla.controller.gripper import (
     GripperConfigError,
     GripperRuntimeError,
+    GripperWriter,
     make_gripper_adapter,
 )
-from tests.fakes import FakeDoCommandGripper
+from tests.fakes import FakeDoCommandGripper, FakePercentOpenGripper
 
 # ---------------------------------------------------------------------------
 # none
@@ -85,6 +90,236 @@ def test_gripper_config_error_is_a_vla_error():
 def test_gripper_runtime_error_is_a_vla_error():
     assert issubclass(GripperRuntimeError, VLAError)
     assert issubclass(GripperRuntimeError, RuntimeError)
+
+
+# ---------------------------------------------------------------------------
+# percent_open
+# ---------------------------------------------------------------------------
+def _pct(gripper, **overrides):
+    return make_gripper_adapter({"type": "percent_open", "name": "grip", **overrides}, {"grip": gripper})
+
+
+def test_percent_open_adapter_wires_its_attributes():
+    a = _pct(FakePercentOpenGripper())
+    assert a.in_state is True
+    assert a.uses_degrees is False
+    assert a.dependency_name == "grip"
+    assert a.arm_joint_index is None
+    assert a.has_normalized_tail is True
+
+
+def test_percent_open_requires_a_name():
+    with pytest.raises(GripperConfigError, match="name"):
+        make_gripper_adapter({"type": "percent_open"}, {})
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [{"open_value": 95.0}, {"closed_value": 0.0}, {"read_key": "pos"}, {"write_args": {}}],
+    ids=["open_value", "closed_value", "read_key", "write_args"],
+)
+def test_percent_open_rejects_do_command_keys(stray):
+    """Left behind after switching from do_command, these would look like they
+    calibrate the gripper while doing nothing."""
+    with pytest.raises(GripperConfigError, match=next(iter(stray))):
+        _pct(FakePercentOpenGripper(), **stray)
+
+
+@pytest.mark.parametrize(
+    "percent_open,expected",
+    [(1.0, 0.0), (0.0, 1.0), (0.25, 0.75)],
+    ids=["fully-open", "fully-closed", "quarter-open"],
+)
+async def test_percent_open_read_inverts_viams_scale(percent_open, expected):
+    """Viam's 1.0 = fully open; this module's 0.0 = fully open."""
+    adapter = _pct(FakePercentOpenGripper(percent_open=percent_open))
+    assert await adapter.read() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(0.0, 1.0), (1.0, 0.0), (0.25, 0.75)],
+    ids=["open", "closed", "quarter-closed"],
+)
+async def test_percent_open_write_inverts_onto_viams_scale(value, expected):
+    g = FakePercentOpenGripper()
+    await _pct(g).write(value)
+    assert g.calls == [("set", pytest.approx(expected))]
+
+
+@pytest.mark.parametrize("value,expected", [(-0.2, 1.0), (1.7, 0.0)])
+async def test_percent_open_write_clamps_out_of_range_actions(value, expected):
+    g = FakePercentOpenGripper()
+    await _pct(g).write(value)
+    assert g.calls == [("set", pytest.approx(expected))]
+
+
+@pytest.mark.parametrize("raw,expected", [(1.03, 0.0), (-0.02, 1.0)], ids=["past-open", "past-closed"])
+async def test_percent_open_read_clamps_just_past_a_rail(raw, expected):
+    adapter = _pct(FakePercentOpenGripper(percent_open=raw))
+    assert await adapter.read() == expected
+
+
+@pytest.mark.parametrize(
+    "raw", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"]
+)
+async def test_percent_open_read_refuses_a_non_finite_reading(raw):
+    adapter = _pct(FakePercentOpenGripper(percent_open=raw))
+    with pytest.raises(GripperRuntimeError, match="non-finite"):
+        await adapter.read()
+
+
+@pytest.mark.parametrize("raw", ["halfway", True, None], ids=["string", "bool", "none"])
+async def test_percent_open_read_refuses_a_non_numeric_reading(raw):
+    adapter = _pct(FakePercentOpenGripper(percent_open=raw))
+    with pytest.raises(GripperRuntimeError, match="non-numeric"):
+        await adapter.read()
+
+
+async def test_percent_open_round_trips_through_the_driver():
+    g = FakePercentOpenGripper()
+    adapter = _pct(g)
+    await adapter.write(0.25)
+    assert await adapter.read() == pytest.approx(0.25)
+
+
+async def test_percent_open_read_names_the_fix_when_get_percent_open_is_unimplemented():
+    """viam-server has no fallback for GetPercentOpen, so a gripper module that
+    predates it answers UNIMPLEMENTED; the operator needs to be told what to change."""
+    adapter = _pct(FakePercentOpenGripper(unimplemented=True))
+    with pytest.raises(GripperRuntimeError, match="does not implement GetPercentOpen") as info:
+        await adapter.read()
+    assert "do_command" in str(info.value) and "Upgrade the gripper module" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [NotImplementedError(), MethodNotImplementedError("get_percent_open")],
+    ids=["in-process", "sdk-error"],
+)
+async def test_percent_open_read_treats_every_unimplemented_shape_alike(exc):
+    class Raising(FakePercentOpenGripper):
+        async def get_percent_open(self, **kw):
+            raise exc
+
+    with pytest.raises(GripperRuntimeError, match="does not implement GetPercentOpen"):
+        await _pct(Raising()).read()
+
+
+async def test_percent_open_write_names_the_fix_when_set_percent_open_is_unimplemented():
+    adapter = _pct(FakePercentOpenGripper(unimplemented=True))
+    with pytest.raises(GripperRuntimeError, match="does not implement SetPercentOpen"):
+        await adapter.write(0.5)
+
+
+@pytest.mark.parametrize(
+    "fake,match",
+    [
+        (FakePercentOpenGripper(supported=False), "percent_open_supported=false"),
+        (FakePercentOpenGripper(unimplemented=True), "does not implement GetProperties"),
+    ],
+    ids=["unsupported", "unimplemented"],
+)
+async def test_percent_open_check_supported_refuses(fake, match):
+    with pytest.raises(GripperRuntimeError, match=match):
+        await _pct(fake).check_supported()
+
+
+async def test_percent_open_check_supported_passes_a_supporting_gripper():
+    await _pct(FakePercentOpenGripper()).check_supported()
+
+
+async def test_percent_open_other_grpc_errors_propagate_unchanged():
+    class Unavailable(FakePercentOpenGripper):
+        async def get_percent_open(self, **kw):
+            raise GRPCError(Status.UNAVAILABLE, "down")
+
+    with pytest.raises(GRPCError):
+        await _pct(Unavailable()).read()
+
+
+async def test_percent_open_sends_up_to_three_writes_then_the_newest():
+    """set_percent_open may block until the jaws settle. Up to three writes go
+    out without waiting on each other; past that, the newest value waits."""
+    release = asyncio.Event()
+
+    class Slow(FakePercentOpenGripper):
+        async def set_percent_open(self, percent_open, **kw):
+            await super().set_percent_open(percent_open, **kw)
+            await release.wait()
+
+    g = Slow()
+    writer = GripperWriter(_pct(g), timeout_s=5.0)
+    for value in (0.0, 0.2, 0.4, 0.6, 0.8):
+        await asyncio.wait_for(writer.submit(value), 0.1)  # never waits on the write
+    # Three on the wire (inverted); 0.6 was replaced by 0.8 while waiting.
+    assert g.calls == [("set", 1.0), ("set", pytest.approx(0.8)), ("set", pytest.approx(0.6))]
+    release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    writer.check()
+    assert g.calls[3:] == [("set", pytest.approx(0.2))]
+
+
+async def test_a_value_equal_to_the_last_one_sent_is_skipped():
+    g = FakePercentOpenGripper()
+    writer = GripperWriter(_pct(g), timeout_s=5.0)
+    for value in (0.5, 0.5, 0.5, 0.7, 0.7):
+        await writer.submit(value)
+        await asyncio.sleep(0)
+    assert g.calls == [("set", pytest.approx(0.5)), ("set", pytest.approx(0.3))]
+
+
+async def test_a_failed_background_write_is_raised_by_the_next_submit():
+    class Broken(FakePercentOpenGripper):
+        async def set_percent_open(self, percent_open, **kw):
+            raise GRPCError(Status.UNAVAILABLE, "down")
+
+    writer = GripperWriter(_pct(Broken()), timeout_s=5.0)
+    await writer.submit(0.5)
+    await asyncio.sleep(0)
+    with pytest.raises(GRPCError):
+        await writer.submit(0.6)
+
+
+async def test_drop_cancels_every_in_flight_percent_open_write():
+    tasks = []
+
+    class Hang(FakePercentOpenGripper):
+        async def set_percent_open(self, percent_open, **kw):
+            tasks.append(asyncio.current_task())
+            await asyncio.Event().wait()
+
+    writer = GripperWriter(_pct(Hang()), timeout_s=5.0)
+    for value in (0.1, 0.2):
+        await writer.submit(value)
+    assert len(tasks) == 2
+    writer.drop()
+    await asyncio.sleep(0)
+    assert all(t.cancelled() for t in tasks)
+
+
+async def test_do_command_writes_keep_one_in_flight_latest_wins():
+    release = asyncio.Event()
+
+    class Slow(FakeDoCommandGripper):
+        async def do_command(self, command, **kw):
+            result = await super().do_command(command, **kw)
+            if "set" in command:
+                await release.wait()
+            return result
+
+    g = Slow(position=95.0)
+    writer = GripperWriter(_do_cmd(g), timeout_s=5.0)
+    for value in (0.0, 0.2, 0.4, 0.6):
+        await asyncio.wait_for(writer.submit(value), 0.1)
+    assert [c for c in g.commands if "set" in c] == [{"set": pytest.approx(95.0)}]
+    release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    writer.check()
+    # Only the newest, 0.6 (95 * 0.4 = 38), followed the in-flight one.
+    assert [c["set"] for c in g.commands if "set" in c] == [pytest.approx(95.0), pytest.approx(38.0)]
 
 
 # ---------------------------------------------------------------------------

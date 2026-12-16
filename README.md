@@ -374,14 +374,14 @@ backoff for up to `policy_ready_timeout_s`.
 | `arm` | string | required | Name of the Viam `arm` component to drive. |
 | `cameras` | object (feature key → camera name), or array of camera names | required | Must cover every key the policy reports in `specs.image_feature_keys`. An array is matched to the policy's image features by name (`-`/`.` → `_`) at start. |
 | `state_joint_indices` | array of integers | optional under `action_space: "joints"` when the checkpoint ships `meta/info.json`; resolved at start | Maps Viam joint order (base → end-effector) onto the state-vector position the checkpoint expects. Indices, not names — Viam joint names are not guaranteed to match LeRobot feature names. Rejected under `delta-ee`, which builds its state from `EndPosition`. |
-| `gripper` | object | `{"type": "none"}` | Discriminated union — three variants, see below. |
+| `gripper` | object | `{"type": "none"}` | Discriminated union — `arm_joint`, `percent_open`, `do_command` (deprecated) or `none`; see [Gripper variants](#gripper-variants). |
 | `task` | string | `""` | Default task instruction; overridable per `start` call. |
 | `fps` | number | `10.0` | Control loop rate. |
 | `smooth_rows` | odd integer, or 0 | `7`, `0` under `delta-ee` | Rows in the zero-phase quadratic (Savitzky–Golay) filter applied to each chunk as it lands. Removes tick-to-tick jitter in the policy's output without adding lag. `0` turns it off. See [Execution timing](#execution-timing). |
 | `starvation_grace_ticks` | integer | `3` | How many consecutive bad ticks the loop tolerates before halting. Counts consecutive tick *failures* (when `stop_on_error` is `false`) and, under `delta-ee`, consecutive `move_to_position` refusals. Waiting for a chunk is never fatal and never counted here; see `starved_ticks`. |
 | `policy_ready_timeout_s` | integer | `600` | How long, in the background, `start` waits for a cold policy before giving up. |
 | `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Raise it for a slow policy. |
-| `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
+| `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee`, `ee-pose`, with `limbs` or with a `percent_open` or `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper write (`set_percent_open`, or a DoCommand `set`) that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
 | `state_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit of the state vector sent to the policy. `"normalized"` is not yet supported — see [Limitations](#limitations). Under `delta-ee` this is per-segment; see [Units](#units). |
 | `action_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit the policy's action is expressed in. Per-segment under `delta-ee`. |
 | `image_encoding` | `jpeg` \| `png` \| `raw` | `"jpeg"` | A debugging knob (JPEG artifacts vs. the training distribution), not a tuning one. |
@@ -405,7 +405,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `safety.max_start_delta_mm` | number | `50.0` | `ee-pose` only. `start` refuses outright if a limb's first target is farther than this (translation) from its measured pose. |
 | `safety.max_lead_mm` | number | `100.0` | `ee-pose` only. Every tick after the first, the run stops with an error if a limb's previous commanded pose is farther than this from its measured pose — a stalled teleop planner. |
 | `motion` | string | `"builtin"` | `ee-pose` only. The motion service whose `teleop_*` DoCommands stream the poses. |
-| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `do_command` `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, optional `joint_limits_degs` (one `[min, max]` per arm joint, degrees), no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
+| `limbs` | array | required under `ee-pose` | Under `ee-pose`, one object per limb: `name`, `arm`, `frame` (the component whose pose is read and commanded), optional `reference_frame` (the frame that pose is in, default `world`), and a `gripper` block. Under `joints` (several arms), `name`, `arm` and the `gripper` block, optional `joint_limits_degs` (one `[min, max]` per arm joint, degrees), no `frame`, and `arm` is not set at top level: see [Several arms under `joints`](#several-arms-under-joints). The `gripper` block is `{"type": "percent_open", "name"}`, or a deprecated `do_command` block (a block with no `type` is `do_command`). See also [`action_space: "ee-pose"`](#action_space-ee-pose). |
 | `safety.stop_on_error` | boolean | `true` | Whether a failure producing the next action (camera read, observation assembly, the policy call) halts the loop, or is logged and the tick skipped. |
 
 ### `action_space`
@@ -475,12 +475,15 @@ ALOHA bimanual ACT), give `limbs` instead of `arm` and `gripper`:
   "policy_service": "vla-policy",
   "cameras": { "observation.images.top": "cam-top" },
   "limbs": [
-    { "name": "left",  "arm": "left-arm",  "gripper": { "name": "left-gripper",  "open_value": 100.0, "closed_value": 0.0 } },
-    { "name": "right", "arm": "right-arm", "gripper": { "name": "right-gripper", "open_value": 100.0, "closed_value": 0.0 } }
+    { "name": "left",  "arm": "left-arm",  "gripper": { "type": "percent_open", "name": "left-gripper" } },
+    { "name": "right", "arm": "right-arm", "gripper": { "type": "percent_open", "name": "right-gripper" } }
   ],
   "fps": 50.0
 }
 ```
+
+Each limb's `gripper` is a `percent_open` block, or a deprecated `do_command` block for a gripper module without
+`SetPercentOpen`/`GetPercentOpen` (a block with no `type` is `do_command` and needs `open_value`/`closed_value`).
 
 State and action rows are the limbs in config order, each limb its arm's joints (degrees, Viam order) followed by
 its grip (normalized closure, `0` = open): `[left joints..., left grip, right joints..., right grip]`. Two six-joint
@@ -711,16 +714,48 @@ VIAM_API_KEY=... VIAM_API_KEY_ID=... \
 A VLA emits one continuous gripper value per tick; Viam offers several ways to
 carry it, at different fidelity.
 
-**`arm_joint`** — recommended default. The gripper rides the arm's own joint vector (SO-100-style
-drivers commonly expose it as the last joint), so read and write cost no extra round trip.
-Value follows `action_units` like every other joint.
+**`arm_joint`** — recommended when the gripper is a joint of the arm. The gripper rides the arm's
+own joint vector (SO-100-style drivers commonly expose it as the last joint), so read and write
+cost no extra round trip. Value follows `action_units` like every other joint.
 
 ```json
 { "type": "arm_joint", "joint_index": 5 }
 ```
 
-**`do_command`** — proportional control for drivers that expose it through
-`DoCommand` rather than the typed API. Requires that the driver implement
+**`percent_open`** — recommended for a separate gripper component. Proportional control
+through the typed Gripper API: `set_percent_open` to write, `get_percent_open` to read.
+`name` is required; there is nothing else to configure, since the driver owns its own
+calibration and reports a normalized value. The same block serves so-101
+(`devrel:so101:gripper`) and xarm (`viam:ufactory:gripper`), which under `do_command` need
+different endpoints, read keys and write args:
+
+```json
+{ "type": "percent_open", "name": "grip" }
+```
+
+> **Needs a gripper module version that implements `SetPercentOpen` and `GetPercentOpen`**
+> (for so-101 and xarm alike).
+> viam-server falls back to `Grab`/`Open` for `SetPercentOpen` on a gripper that does not
+> implement it, but `GetPercentOpen` has no fallback, so an older module is refused at
+> `start`, before any motion, with an error naming the fix: upgrade the gripper module, or
+> use `do_command` below until a version with `SetPercentOpen` ships.
+
+> **The scale is inverted at the API boundary.** Viam's percent open is `0.0` = fully
+> closed, `1.0` = fully open. This module's gripper channel is the opposite (`0.0` = fully
+> open, `1.0` = closed), and existing checkpoints and datasets were recorded that way, so
+> the convention does not change: the controller writes `set_percent_open(1 - value)` and
+> reads `1 - get_percent_open()`. A reading just outside `[0, 1]` is clamped; a non-finite
+> or non-numeric one is refused.
+
+`open_value`, `closed_value`, `read_key` and `write_args` belong to `do_command` and are
+refused here, so a block switched over from `do_command` cannot keep endpoints that look
+like they calibrate something.
+
+**`do_command`** — **deprecated**; use `percent_open` once the gripper module implements
+`SetPercentOpen`/`GetPercentOpen`. It is kept for modules that predate them, and will be
+removed once gripper modules have shipped `SetPercentOpen` (tracked in RSDK-14918).
+Proportional control for drivers that expose it through `DoCommand` rather than the typed
+API, with the driver's native scale configured by hand. Requires that the driver implement
 `{"get": true}` → `{<read_key>: number}` and `{"set": number}`.
 `devrel:so101:gripper` and `viam:ufactory:gripper` both do.
 
@@ -729,6 +764,8 @@ extreme and are **required** — there is no safe default, since a percentage
 guess would silently saturate a raw-unit driver within the first percent of
 its travel. They may run in either direction, which is how this variant
 carries a driver whose scale counts *up* toward open.
+
+so-101 (`devrel:so101:gripper`):
 
 ```json
 { "type": "do_command", "name": "grip",
@@ -743,6 +780,8 @@ carries a driver whose scale counts *up* toward open.
 > `set`/`set_position` commands gained it alongside the arm's); an older
 > version ignores the key and simply keeps blocking, so setting it is safe
 > either way.
+
+xarm (`viam:ufactory:gripper`):
 
 ```json
 { "type": "do_command", "name": "grip", "read_key": "pos",
@@ -760,13 +799,13 @@ than clamped: small excursions are calibration slop (so-101 calls 95 fully
 open while the servo reaches 100), but a large one means the configured
 endpoints do not describe this driver's scale at all.
 
-> **Gripper writes don't hold up the arm.** The controller sends each `set` from
-> a background task, one at a time; a value that comes due while a write is in
-> flight replaces any still waiting (latest wins). So a driver that blocks until
-> the jaw settles, like the xarm one above (up to 10 seconds, with no way to opt
-> out), delays later gripper changes but never the arm's ticks. Each write is
-> still bounded by `rpc_timeout_s`, and a failed or timed-out write stops the run
-> on the next tick: for the xarm, set `rpc_timeout_s` above its settle time (12).
+> **Gripper writes don't hold up the arm.** The controller sends each write from
+> a background task and never waits for it in the control loop: up to three at once
+> for `percent_open`, one for `do_command`. When that many are running, the newest
+> value waits and replaces any older one still waiting; a value equal to the last
+> one sent is skipped. Each write is bounded by `rpc_timeout_s`, and a failed or
+> timed-out write stops the run on the next tick: for the xarm, whose `set` blocks
+> up to 10 seconds, set `rpc_timeout_s` above its settle time (12).
 
 **`none`** — no gripper channel.
 
@@ -774,7 +813,7 @@ endpoints do not describe this driver's scale at all.
 { "type": "none" }
 ```
 
-`do_command` hands the controller a normalized `0.0`–`1.0` value
+`percent_open` and `do_command` hand the controller a normalized `0.0`–`1.0` value
 (`0` = fully open), matching how LeRobot datasets typically encode a gripper
 channel. `arm_joint` carries degrees, per `action_units`.
 
@@ -784,8 +823,8 @@ channel. `arm_joint` carries degrees, per `action_units`.
 > carries a usable aperture against a driver whose gripper model is
 > **jointed**. `gripper.MakeModel` builds a zero-DOF model, and every driver
 > we support (`devrel:so101:gripper` included) is zero-DOF, so the adapters
-> that used it could never read an aperture at all. `do_command` is the
-> variant that works, and normalizes honestly.
+> that used it could never read an aperture at all. `percent_open` is the
+> typed-API variant that carries an aperture.
 
 ### Arm writes do not wait for settle
 
@@ -814,8 +853,9 @@ whatever blocking behaviour the driver defaults to. Values must be real
 booleans — xArm compares `extra["waitAtEnd"] == false`, so `0` or `"false"`
 would silently keep the arm blocking.
 
-Note this is the *arm* channel only. The gripper's equivalent is opt-in: set
-`write_args: {"wait": false}` on a `do_command` block, as the so-101 example
+Note this is the *arm* channel only. A gripper write never holds up a tick (see
+[Gripper variants](#gripper-variants)); on a `do_command` block you can also set
+`write_args: {"wait": false}` so the driver itself returns early, as the so-101 example
 above does. Under `arm_write: "stream"`, the same `extra` is passed once, when
 the stream opens, rather than on every tick.
 
@@ -1014,7 +1054,7 @@ Applied to every action, in this fixed order, before it reaches the arm:
    sign of wrong units or wrong joint order** — it is deliberately loud rather than
    silently "handled."
 
-The trailing gripper channel (`do_command`) is exempt
+The trailing gripper channel (`percent_open` or `do_command`) is exempt
 from the degree-shaped delta and limit clamps — it gets its own `[0, 1]` clamp instead,
 counted separately as `clamp_counts["gripper"]`.
 
@@ -1039,7 +1079,9 @@ So the policy's state and action are both `10 * L` dimensions; a policy that dec
 else is refused before any motion. Poses are read with the motion service's
 `get_pose(frame, reference_frame)`; poses are streamed with its `teleop_start` / `teleop_move` /
 `teleop_stop` DoCommands (RDK 1.17+), so one pipeline plans all limbs jointly. Each limb's
-gripper is a `do_command` gripper, written alongside the pose.
+gripper is a `percent_open` gripper (or a deprecated `do_command` one), written alongside the
+pose. A limb `gripper` block with no `type` is read as `do_command`, so it needs
+`open_value`/`closed_value`.
 
 A lerobot-training `ee` checkpoint is in each arm's base frame, so set
 `reference_frame: "<arm>_origin"` on each limb (for example `"left-arm_origin"`); the limb's `frame`
@@ -1052,9 +1094,9 @@ must sit at zero offset from the arm's end, so its pose there equals the arm's `
   "motion": "builtin",
   "limbs": [
     {"name": "left", "arm": "left-arm", "frame": "left-gripper",
-     "gripper": {"name": "left-gripper", "open_value": 100, "closed_value": 0}},
+     "gripper": {"type": "percent_open", "name": "left-gripper"}},
     {"name": "right", "arm": "right-arm", "frame": "right-gripper",
-     "gripper": {"name": "right-gripper", "open_value": 100, "closed_value": 0}}
+     "gripper": {"type": "percent_open", "name": "right-gripper"}}
   ],
   "cameras": { "top": "top" },
   "fps": 15,

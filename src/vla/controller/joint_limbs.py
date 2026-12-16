@@ -1,4 +1,4 @@
-"""action_space="joints" with several arms: one limb per arm, each with a do_command gripper.
+"""action_space="joints" with several arms: one limb per arm, each with a normalized gripper (`percent_open` or `do_command`).
 
 Row layout, state and action alike, limbs in config order:
 

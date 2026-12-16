@@ -3,22 +3,29 @@
 A VLA emits one continuous gripper value per tick. Viam offers several ways
 to carry it at different fidelity, so the config picks one explicitly:
 
-  arm_joint   gripper is joint N of the arm; value is a joint angle
-              following ``action_units``, like every other joint.
-  do_command  proportional control through DoCommand, for drivers that
-              expose it there instead of the typed API
-              (``devrel:so101:gripper``, ``viam:ufactory:gripper``).
-  none        no gripper channel.
+  arm_joint     gripper is joint N of the arm; value is a joint angle
+                following ``action_units``, like every other joint.
+  percent_open  proportional control through the typed Gripper API's
+                ``SetPercentOpen``/``GetPercentOpen``. The recommended
+                variant for a separate gripper component.
+  do_command    deprecated: proportional control through a per-driver
+                DoCommand dialect with hand-configured native endpoints
+                (``devrel:so101:gripper``, ``viam:ufactory:gripper``), for
+                gripper modules that predate SetPercentOpen. Removal is
+                tracked under RSDK-14918.
+  none          no gripper channel.
 
 Unit convention: ``arm_joint`` is in degrees (or whatever ``action_units``
-is); ``do_command`` is normalized 0.0-1.0, 0 = fully open,
-matching how LeRobot datasets typically encode a gripper channel.
+is); ``percent_open`` and ``do_command`` are normalized 0.0-1.0, 0 = fully
+open, matching how LeRobot datasets typically encode a gripper channel.
+Viam's percent-open scale runs the other way (0.0 = fully closed), so
+``percent_open`` inverts at the API boundary rather than changing this
+convention, which existing checkpoints and datasets were recorded in.
 
 The typed ``Gripper`` API's ``get_current_inputs``/``go_to_inputs`` pair is
 deliberately not supported. It is a *frame-system* interface -- one value per
 kinematic DOF, in radians or meters -- and ``gripper.MakeModel`` builds a
 zero-DOF model, so it carries no aperture at all for any driver here.
-``do_command`` is the variant that works against a real proportional gripper.
 """
 
 from __future__ import annotations
@@ -28,16 +35,20 @@ import asyncio
 import math
 from typing import Any, Mapping
 
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
+from viam.errors import ViamGRPCError
+
 from vla.config_util import ConfigError, VLAError, as_choice, as_float, as_int, as_str
 
-GRIPPER_TYPES = ("arm_joint", "do_command", "none")
+GRIPPER_TYPES = ("arm_joint", "percent_open", "do_command", "none")
 
 # Variants that resolve their own Viam resource, and so must be named in
 # `ControllerConfig.dependencies()`. Lives here rather than in `config.py`
 # because it is a fact about the adapters: `dependencies()` has to answer it
 # before any adapter exists, so it cannot read `dependency_name` off an
 # instance, but it can import the set from the module that owns the variants.
-GRIPPER_TYPES_NEEDING_DEPENDENCY = frozenset({"do_command"})
+GRIPPER_TYPES_NEEDING_DEPENDENCY = frozenset({"percent_open", "do_command"})
 
 _DEFAULT_READ_KEY = "position"
 
@@ -52,11 +63,13 @@ class GripperRuntimeError(VLAError, RuntimeError):
     """Raised when a gripper adapter cannot perform a requested operation at
     runtime -- as opposed to a config-time mistake.
 
-    Today this is `DoCommandGripper`'s read path: a driver whose DoCommand
-    does not answer with the configured key, answers with a non-numeric or
-    non-finite value, or reports a position far outside the configured
-    endpoints. Each is only discoverable on an actual awaited call, and a
-    bare KeyError/TypeError from deep inside is not an actionable message.
+    Today: a driver whose DoCommand does not answer with the configured key,
+    answers with a non-numeric or non-finite value, or reports a position far
+    outside the configured endpoints (`DoCommandGripper.read`); or a gripper
+    that returns a bad percent open, or does not implement
+    GetPercentOpen/SetPercentOpen at all (`PercentOpenGripper`). Each is only discoverable on an actual awaited
+    call, and a bare KeyError/TypeError/GRPCError from deep inside is not an
+    actionable message.
     """
 
 
@@ -83,7 +96,8 @@ class GripperAdapter(abc.ABC):
     def has_normalized_tail(self) -> bool:
         """Whether this adapter contributes a trailing 0.0-1.0 channel.
 
-        True for every variant whose value is normalized (`do_command`);
+        True for every variant whose value is normalized (`percent_open`,
+        `do_command`);
         False for `arm_joint`, whose channel rides the arm's
         joint vector in ``action_units``, and for `none`, which contributes
         nothing.
@@ -97,6 +111,9 @@ class GripperAdapter(abc.ABC):
         what keeps it prevented.
         """
         return self.in_state and self.arm_joint_index is None
+
+    async def check_supported(self) -> None:
+        """Raise `GripperRuntimeError` if the gripper cannot serve this variant. No-op by default."""
 
     async def read(self) -> float:
         raise NotImplementedError
@@ -128,9 +145,116 @@ class ArmJointGripper(GripperAdapter):
         self.arm_joint_index = joint_index
 
 
+def _is_unimplemented(exc: BaseException) -> bool:
+    # A dependency is a gRPC client in a deployed module (GRPCError), an
+    # in-process resource in tests and local runs (NotImplementedError), and
+    # the SDK raises its own MethodNotImplementedError for some unimplemented
+    # paths; all three mean the same thing here.
+    if isinstance(exc, NotImplementedError):
+        return True
+    if isinstance(exc, GRPCError):
+        return exc.status is Status.UNIMPLEMENTED
+    if isinstance(exc, ViamGRPCError):
+        return exc.grpc_code is Status.UNIMPLEMENTED
+    return False
+
+
+class PercentOpenGripper(GripperAdapter):
+    """Proportional control through the typed Gripper API's
+    ``SetPercentOpen``/``GetPercentOpen``.
+
+    Viam's scale is 0.0 = fully closed, 1.0 = fully open; this module's
+    channel is 0.0 = fully open, 1.0 = fully closed. So the adapter inverts
+    at the boundary in both directions -- ``write(v)`` sends
+    ``set_percent_open(1 - v)`` and ``read()`` returns
+    ``1 - get_percent_open()`` -- and the policy-facing convention, which
+    existing checkpoints and datasets were recorded in, does not change.
+
+    No endpoints to configure: the driver owns its own calibration and
+    reports a normalized value, which is what replaces ``do_command``'s
+    per-driver ``open_value``/``closed_value``.
+
+    ``set_percent_open`` may block until the jaws settle, like open/grab.
+    The tick loop writes through `GripperWriter`, which never makes it wait.
+
+    viam-server falls back to Grab/Open for ``SetPercentOpen`` on a gripper
+    that does not implement it, but ``GetPercentOpen`` has no fallback. The
+    controller reads the gripper before any motion, so a module too old for
+    this variant fails there with a message naming the fix.
+    """
+
+    def __init__(self, name: str, gripper: Any) -> None:
+        self.dependency_name = name
+        self._gripper = gripper
+
+    def _unimplemented(self, method: str) -> GripperRuntimeError:
+        return GripperRuntimeError(
+            f"gripper {self.dependency_name!r} does not implement {method}; "
+            'gripper.type="percent_open" needs a gripper module version that implements '
+            "GetProperties, SetPercentOpen and GetPercentOpen. Upgrade the gripper module, or use "
+            'gripper.type="do_command" with its open_value/closed_value.'
+        )
+
+    async def check_supported(self) -> None:
+        # GetProperties says whether the gripper can measure its opening at all: a vacuum or
+        # suction gripper reports false, and its GetPercentOpen need not fail, so the read
+        # alone would not catch it.
+        try:
+            props = await self._gripper.get_properties()
+        except Exception as exc:
+            if _is_unimplemented(exc):
+                raise self._unimplemented("GetProperties") from exc
+            raise
+        if not props.percent_open_supported:
+            raise GripperRuntimeError(
+                f"gripper {self.dependency_name!r} reports percent_open_supported=false: it cannot "
+                'measure its opening (a vacuum or suction gripper, for example), so gripper.type="percent_open" '
+                "cannot drive it. Command it outside the policy, or use a gripper that supports it."
+            )
+
+    async def read(self) -> float:
+        try:
+            value = await self._gripper.get_percent_open()
+        except Exception as exc:
+            if _is_unimplemented(exc):
+                raise self._unimplemented("GetPercentOpen") from exc
+            raise
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise GripperRuntimeError(
+                f"gripper {self.dependency_name!r} get_percent_open() returned a "
+                f"non-numeric value: {value!r} ({type(value).__name__})"
+            )
+        if not math.isfinite(value):
+            raise GripperRuntimeError(
+                f"gripper {self.dependency_name!r} get_percent_open() returned a "
+                f"non-finite value: {value!r}. A non-finite reading would clamp to a "
+                "fabricated endpoint and report a confidently wrong aperture to the "
+                "policy, so it is refused rather than silently normalized."
+            )
+        # Clamped rather than refused: the scale is the driver's own
+        # normalization, so a value just outside [0, 1] is its calibration
+        # slop, and there are no configured endpoints here that could be the
+        # thing that is wrong.
+        return 1.0 - _clamp_unit(value)
+
+    async def write(self, value: float) -> None:
+        # Same contract as DoCommandGripper.write: callers pass a finite,
+        # already-clamped value, and the clamp is a backstop.
+        try:
+            await self._gripper.set_percent_open(1.0 - _clamp_unit(value))
+        except Exception as exc:
+            if _is_unimplemented(exc):
+                raise self._unimplemented("SetPercentOpen") from exc
+            raise
+
+
 class DoCommandGripper(GripperAdapter):
     """Proportional control through ``DoCommand``, for drivers that expose it
     there rather than through the typed API.
+
+    Deprecated: use `PercentOpenGripper` (``type: "percent_open"``) with a
+    gripper module that implements SetPercentOpen/GetPercentOpen. Kept for
+    gripper modules that predate it; removal is tracked under RSDK-14918.
 
     Contract: any gripper whose ``DoCommand`` implements ``{"get": True}`` ->
     ``{read_key: number}`` and ``{"set": number}``. Both
@@ -253,21 +377,30 @@ class DoCommandGripper(GripperAdapter):
 
 
 class GripperWriter:
-    """Writes a gripper from a background task, latest wins.
+    """Writes a gripper from background tasks, so the control tick never waits
+    on the driver.
 
-    A driver whose `set` blocks until the jaws settle (viam:ufactory:gripper,
-    up to ~10 s) would stall every arm write behind it if the control tick
-    awaited the write. `submit` hands the value to a writer task instead: one
-    write in flight, a value that arrives meanwhile replaces the waiting one
-    (only the newest target matters). A failed or timed-out write is raised
-    by the next `submit` or `check`, so it stays fatal to the run.
+    A driver whose write blocks until the jaws settle (``set_percent_open``
+    may, as may viam:ufactory:gripper's DoCommand ``set``, up to ~10 s) would
+    stall every arm write behind it if the control tick awaited the write.
+
+    A value is sent at once while fewer than ``max_in_flight`` writes are
+    running (3 for ``percent_open``, 1 for ``do_command``, whose drivers expect
+    one call at a time); otherwise it waits, and a newer value replaces it
+    (latest wins). A value equal to the last one sent is skipped. The cap keeps
+    a driver that queues its moves from building a backlog of stale targets.
+
+    Each write is bounded by ``timeout_s``, and a failed or timed-out write is
+    raised by the next `submit` or `check`, so it stays fatal to the run.
     """
 
     def __init__(self, gripper: GripperAdapter, timeout_s: float) -> None:
         self._gripper = gripper
         self._timeout_s = timeout_s
+        self._max_in_flight = 3 if isinstance(gripper, PercentOpenGripper) else 1
         self._pending: float | None = None
-        self._task: asyncio.Task | None = None
+        self._last_sent: float | None = None
+        self._tasks: set[asyncio.Task] = set()
         self._error: BaseException | None = None
 
     def check(self) -> None:
@@ -279,32 +412,47 @@ class GripperWriter:
     async def submit(self, value: float) -> None:
         self.check()
         self._pending = value
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run())
-            # One yield lets the writer send its RPC now, in this tick, right
-            # after the arm move, rather than after the tick's pacing sleep.
-            await asyncio.sleep(0)
+        self._pump()
+        # One yield lets the writer send its RPC now, in this tick, right
+        # after the arm move, rather than after the tick's pacing sleep.
+        await asyncio.sleep(0)
 
-    async def _run(self) -> None:
-        while self._pending is not None:
+    def _pump(self) -> None:
+        if self._pending is None or self._error is not None:
+            return
+        if self._pending == self._last_sent:
+            self._pending = None
+            return
+        if len(self._tasks) < self._max_in_flight:
             value, self._pending = self._pending, None
-            try:
-                await asyncio.wait_for(self._gripper.write(value), self._timeout_s)
-            except asyncio.TimeoutError:
-                self._error = TimeoutError(f"gripper write did not return within {self._timeout_s:.2f}s")
-                return
-            except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
-                self._error = exc
-                return
+            self._last_sent = value
+            task = asyncio.create_task(self._send(value))
+            self._tasks.add(task)
+            task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        self._pump()
+
+    async def _send(self, value: float) -> None:
+        try:
+            await asyncio.wait_for(self._gripper.write(value), self._timeout_s)
+        except asyncio.TimeoutError:
+            self._error = self._error or TimeoutError(
+                f"gripper write did not return within {self._timeout_s:.2f}s"
+            )
+        except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
+            self._error = self._error or exc
 
     def drop(self) -> None:
-        """Forget a pending value and error and cancel an in-flight write: a
+        """Forget a pending value and error and cancel in-flight writes: a
         stale change must not fire after a stop, an error or a reconfigure."""
         self._pending = None
+        self._last_sent = None
         self._error = None
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self._task = None
+        for task in self._tasks:
+            task.cancel()
+        self._tasks.clear()
 
 
 def make_gripper_adapter(
@@ -335,6 +483,19 @@ def make_gripper_adapter(
     if not name:
         raise GripperConfigError(f"gripper.type={kind!r} requires name")
     name = as_str(name, "gripper.name")
+
+    if kind == "percent_open":
+        stray = sorted(
+            {"open_value", "closed_value", "read_key", "write_args"} & raw.keys()
+        )
+        if stray:
+            raise GripperConfigError(
+                f'gripper.type="percent_open" does not take {", ".join(stray)}: the driver '
+                "reports and accepts a normalized percent open itself. Remove them, or use "
+                'gripper.type="do_command" if this gripper module does not implement '
+                "SetPercentOpen/GetPercentOpen."
+            )
+        return PercentOpenGripper(name, dependencies.get(name))
 
     # kind == "do_command"
     missing = [field for field in ("open_value", "closed_value") if field not in raw]

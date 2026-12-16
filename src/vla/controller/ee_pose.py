@@ -87,7 +87,7 @@ class Limbs:
         self._motion_name = motion_name
         self._arms = dict(arms)
         self._grippers = list(grippers)
-        # Grips are written in the background, latest wins, so a gripper whose
+        # Grips are written in the background (see GripperWriter), so a gripper whose
         # `set` blocks until the jaws settle does not stall the teleop stream.
         self._writers = [GripperWriter(g, rpc_timeout_s) for g in grippers]
         self._safety = safety
