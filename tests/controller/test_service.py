@@ -3078,7 +3078,7 @@ async def test_a_slow_set_percent_open_does_not_stall_the_arm():
     await svc.do_command({"command": "stop"})
     assert status["state"] == "running" and status["last_error"] == ""
     assert len(arm.moves) - moves_at >= 3  # ticks kept moving the arm behind the write
-    assert g.max_in_flight == 1  # one call at a time; newer values waited, latest wins
+    assert g.max_in_flight > 1  # fire and forget: later targets went out while one blocked
 
 
 # ---------------------------------------------------------------------------

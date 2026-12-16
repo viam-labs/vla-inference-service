@@ -238,10 +238,9 @@ async def test_percent_open_other_grpc_errors_propagate_unchanged():
         await _pct(Unavailable()).read()
 
 
-async def test_a_slow_set_percent_open_writes_only_the_newest_pending_value():
-    """set_percent_open may block until the jaws settle. GripperWriter keeps
-    one call in flight and replaces, rather than queues, values that arrive
-    meanwhile, so submit never waits on the driver."""
+async def test_percent_open_writes_are_fire_and_forget():
+    """set_percent_open may block until the jaws settle. Each submit sends its
+    value at once, without waiting on the call before it."""
     release = asyncio.Event()
 
     class Slow(FakePercentOpenGripper):
@@ -251,17 +250,65 @@ async def test_a_slow_set_percent_open_writes_only_the_newest_pending_value():
 
     g = Slow()
     writer = GripperWriter(_pct(g), timeout_s=5.0)
-    await writer.submit(0.0)
-    assert g.calls == [("set", 1.0)]  # in flight, blocked
-    for value in (0.2, 0.4, 0.6):
+    for value in (0.0, 0.2, 0.4, 0.6):
         await asyncio.wait_for(writer.submit(value), 0.1)  # never waits on the write
-    assert g.calls == [("set", 1.0)]  # nothing queued behind it
+    # All four are on the wire while the first is still blocked (inverted).
+    assert g.calls == [("set", 1.0), ("set", pytest.approx(0.8)),
+                       ("set", pytest.approx(0.6)), ("set", pytest.approx(0.4))]
     release.set()
     for _ in range(5):
         await asyncio.sleep(0)
     writer.check()
-    # Only the newest submit, 0.6, is sent (inverted to 0.4); 0.2 and 0.4 were replaced.
-    assert g.calls == [("set", 1.0), ("set", pytest.approx(0.4))]
+
+
+async def test_a_failed_fire_and_forget_write_is_raised_by_the_next_submit():
+    class Broken(FakePercentOpenGripper):
+        async def set_percent_open(self, percent_open, **kw):
+            raise GRPCError(Status.UNAVAILABLE, "down")
+
+    writer = GripperWriter(_pct(Broken()), timeout_s=5.0)
+    await writer.submit(0.5)
+    await asyncio.sleep(0)
+    with pytest.raises(GRPCError):
+        await writer.submit(0.6)
+
+
+async def test_drop_cancels_every_in_flight_percent_open_write():
+    class Hang(FakePercentOpenGripper):
+        async def set_percent_open(self, percent_open, **kw):
+            await asyncio.Event().wait()
+
+    writer = GripperWriter(_pct(Hang()), timeout_s=5.0)
+    for value in (0.1, 0.2):
+        await writer.submit(value)
+    tasks = list(writer._tasks)
+    assert len(tasks) == 2
+    writer.drop()
+    await asyncio.sleep(0)
+    assert all(t.cancelled() for t in tasks)
+
+
+async def test_do_command_writes_keep_one_in_flight_latest_wins():
+    release = asyncio.Event()
+
+    class Slow(FakeDoCommandGripper):
+        async def do_command(self, command, **kw):
+            result = await super().do_command(command, **kw)
+            if "set" in command:
+                await release.wait()
+            return result
+
+    g = Slow(position=95.0)
+    writer = GripperWriter(_do_cmd(g), timeout_s=5.0)
+    for value in (0.0, 0.2, 0.4, 0.6):
+        await asyncio.wait_for(writer.submit(value), 0.1)
+    assert [c for c in g.commands if "set" in c] == [{"set": pytest.approx(95.0)}]
+    release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    writer.check()
+    # Only the newest, 0.6 (95 * 0.4 = 38), followed the in-flight one.
+    assert [c["set"] for c in g.commands if "set" in c] == [pytest.approx(95.0), pytest.approx(38.0)]
 
 
 # ---------------------------------------------------------------------------

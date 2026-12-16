@@ -175,8 +175,8 @@ class PercentOpenGripper(GripperAdapter):
     per-driver ``open_value``/``closed_value``.
 
     ``set_percent_open`` may block until the jaws settle, like open/grab.
-    The tick loop writes through `GripperWriter`, so a slow write neither
-    stalls the arm nor queues up stale targets.
+    The tick loop writes through `GripperWriter`, fire and forget: each
+    target is sent at once and the tick never waits for the call to return.
 
     viam-server falls back to Grab/Open for ``SetPercentOpen`` on a gripper
     that does not implement it, but ``GetPercentOpen`` has no fallback. The
@@ -378,21 +378,31 @@ class DoCommandGripper(GripperAdapter):
 
 
 class GripperWriter:
-    """Writes a gripper from a background task, latest wins.
+    """Writes a gripper from background tasks, so the control tick never waits
+    on the driver.
 
     A driver whose write blocks until the jaws settle (``set_percent_open``
-    may, as may viam:ufactory:gripper's DoCommand ``set``, up to ~10 s) would stall every arm write behind it if the control tick
-    awaited the write. `submit` hands the value to a writer task instead: one
-    write in flight, a value that arrives meanwhile replaces the waiting one
-    (only the newest target matters). A failed or timed-out write is raised
-    by the next `submit` or `check`, so it stays fatal to the run.
+    may, as may viam:ufactory:gripper's DoCommand ``set``, up to ~10 s) would
+    stall every arm write behind it if the control tick awaited the write.
+
+    - ``percent_open``: fire and forget. Every value is sent the moment it is
+      submitted, without waiting for an earlier ``SetPercentOpen`` to return;
+      the driver gets the newest target at once.
+    - ``do_command``: one write in flight, and a value that arrives meanwhile
+      replaces the waiting one (latest wins). DoCommand drivers were written
+      for one call at a time, so they keep it.
+
+    Each write is still bounded by ``timeout_s`` in its task, and a failed or
+    timed-out write is raised by the next `submit` or `check`, so it stays
+    fatal to the run.
     """
 
     def __init__(self, gripper: GripperAdapter, timeout_s: float) -> None:
         self._gripper = gripper
         self._timeout_s = timeout_s
+        self._fire_and_forget = isinstance(gripper, PercentOpenGripper)
         self._pending: float | None = None
-        self._task: asyncio.Task | None = None
+        self._tasks: set[asyncio.Task] = set()
         self._error: BaseException | None = None
 
     def check(self) -> None:
@@ -403,33 +413,44 @@ class GripperWriter:
 
     async def submit(self, value: float) -> None:
         self.check()
-        self._pending = value
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run())
-            # One yield lets the writer send its RPC now, in this tick, right
-            # after the arm move, rather than after the tick's pacing sleep.
-            await asyncio.sleep(0)
+        if self._fire_and_forget:
+            self._spawn(self._send(value))
+        else:
+            self._pending = value
+            if all(task.done() for task in self._tasks):
+                self._spawn(self._run())
+        # One yield lets the writer send its RPC now, in this tick, right
+        # after the arm move, rather than after the tick's pacing sleep.
+        await asyncio.sleep(0)
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _send(self, value: float) -> None:
+        try:
+            await asyncio.wait_for(self._gripper.write(value), self._timeout_s)
+        except asyncio.TimeoutError:
+            self._error = self._error or TimeoutError(
+                f"gripper write did not return within {self._timeout_s:.2f}s"
+            )
+        except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
+            self._error = self._error or exc
 
     async def _run(self) -> None:
-        while self._pending is not None:
+        while self._pending is not None and self._error is None:
             value, self._pending = self._pending, None
-            try:
-                await asyncio.wait_for(self._gripper.write(value), self._timeout_s)
-            except asyncio.TimeoutError:
-                self._error = TimeoutError(f"gripper write did not return within {self._timeout_s:.2f}s")
-                return
-            except Exception as exc:  # noqa: BLE001 - raised by the next submit/check
-                self._error = exc
-                return
+            await self._send(value)
 
     def drop(self) -> None:
-        """Forget a pending value and error and cancel an in-flight write: a
+        """Forget a pending value and error and cancel in-flight writes: a
         stale change must not fire after a stop, an error or a reconfigure."""
         self._pending = None
         self._error = None
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self._task = None
+        for task in self._tasks:
+            task.cancel()
+        self._tasks.clear()
 
 
 def make_gripper_adapter(
