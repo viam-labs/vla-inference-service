@@ -173,3 +173,10 @@ async def test_release_and_step_limit(setup):
     assert result["executed"] == 2
     d["gripper-left"].open.assert_awaited_once()
     d["gripper-right"].grab.assert_not_awaited()
+
+
+def test_world_state_client_registered():
+    from viam.resource.registry import Registry
+
+    # Importing just the protobufs leaves this dependency unresolved on viam-server.
+    assert "rdk:service:world_state_store" in {str(api) for api in Registry.REGISTERED_APIS()}

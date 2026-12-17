@@ -6,9 +6,12 @@ import math
 from viam.proto.common import Pose, PoseInFrame, WorldState
 from viam.proto.service.motion import CollisionSpecification, Constraints
 
+# Importing the service registers the client used by the module's parent connection.
+from viam.services.worldstatestore import WorldStateStoreClient
+
 
 async def scene(deps):
-    store = deps["world-state"]
+    store: WorldStateStoreClient = deps["world-state"]
     ids = await store.list_uuids(timeout=5)
     pose, room, kitchen, *props = await asyncio.gather(
         deps["base"].do_command({"command": "get_true_pose"}, timeout=5),
