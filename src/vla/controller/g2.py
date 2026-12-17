@@ -73,7 +73,8 @@ async def read_state(deps):
 
     async def grip(name):
         meta = (await deps[name].is_holding_something()).meta
-        if not np.isfinite([meta["jaw"], meta["closed"]]).all() or meta["closed"] <= 0:
+        # G2 closes toward -0.91. Match the trainer's signed jaw / closed ratio.
+        if not np.isfinite([meta["jaw"], meta["closed"]]).all() or meta["closed"] == 0:
             raise ValueError(f"Invalid jaw metadata for {name}")
         return np.clip(meta["jaw"] / meta["closed"], 0, 1)
 

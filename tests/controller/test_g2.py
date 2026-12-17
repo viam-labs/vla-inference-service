@@ -31,7 +31,7 @@ def setup():
     for key, width in (("arm-left", 7), ("arm-right", 7), ("body", 5), ("head", 3)):
         d[key] = FakeArm(positions=list(range(width)))
     for side in ("left", "right"):
-        d["gripper-" + side].is_holding_something.return_value = NS(meta={"jaw": 1, "closed": 4})
+        d["gripper-" + side].is_holding_something.return_value = NS(meta={"jaw": -0.2275, "closed": -0.91})
     d["odometry"].get_linear_velocity.return_value = NS(x=10, y=0.2)
     d["odometry"].get_angular_velocity.return_value = NS(z=90)
     d["capture-session"].get_readings.return_value = {"active": False}
@@ -180,3 +180,11 @@ def test_world_state_client_registered():
 
     # Importing just the protobufs leaves this dependency unresolved on viam-server.
     assert "rdk:service:world_state_store" in {str(api) for api in Registry.REGISTERED_APIS()}
+
+
+async def test_zero_close_calibration_fails_before_inference(setup):
+    ctrl, d, _, _ = setup
+    d["gripper-left"].is_holding_something.return_value = NS(meta={"jaw": 0, "closed": 0})
+    with pytest.raises(RuntimeError, match="Invalid jaw metadata"):
+        await ctrl.do_command({"command": "step", "task": "pick up"})
+    d["builtin"].move.assert_not_awaited()
