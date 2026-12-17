@@ -1,6 +1,6 @@
 """Module entrypoint.
 
-Importing the two service classes is what registers them: EasyResource
+Importing the service classes is what registers them: EasyResource
 registers each subclass at class-definition time. run_from_registry then
 serves everything in the registry.
 """
@@ -12,6 +12,7 @@ from viam import logging as viam_logging
 from viam.module.module import Module
 from viam.sessions_client import SessionsClient
 
+from vla.controller.g2 import G2Controller  # noqa: F401 - import registers the model
 from vla.controller.service import VLAController  # noqa: F401 - import registers the model
 from vla.policy.service import VLAPolicy  # noqa: F401 - import registers the model
 

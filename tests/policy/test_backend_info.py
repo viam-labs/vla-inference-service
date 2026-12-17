@@ -25,6 +25,7 @@ def test_info_json_fields_are_read_verbatim(tmp_path):
     assert read_dataset_info(tmp_path) == {
         "fps": 10.0,
         "state_names": ["xarm.joint_0", "g.position"],
+        "action_names": ["xarm.joint_0", "g.position"],
     }
 
 

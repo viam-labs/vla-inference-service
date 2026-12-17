@@ -7,7 +7,7 @@ policies in LeRobot `main`; any other LeRobot-registered policy whose checkpoint
 self-describing (a `config.json` plus `model.safetensors` and processor files) should
 load without per-policy code.
 
-The module ships two `rdk:service:generic` resources that communicate over `DoCommand`:
+The module ships three `rdk:service:generic` resources that communicate over `DoCommand`:
 
 - **`viam-labs:vla:policy`** — pure inference over a LeRobot checkpoint. Owns torch. No
   robot knowledge: one request carries images + joint state + a task string, the
@@ -15,6 +15,7 @@ The module ships two `rdk:service:generic` resources that communicate over `DoCo
 - **`viam-labs:vla:controller`** — the observation → inference → actuation loop. Owns
   the cameras, the arm, the gripper adapter, the reference buffer, and all safety clamping.
   Pure numpy; never imports torch.
+- [`viam-labs:vla:g2-controller`](#g2-controller) handles tabletop predictions and bounded Motion requests for the simulated G2.
 
 Splitting them this way means the policy can be tested with no robot attached, and the
 control loop can be developed and tested against a fake policy with no GPU and no torch
@@ -351,6 +352,51 @@ path):
   "warmup_inferences": 3
 }
 ```
+
+## G2 controller
+
+`viam-labs:vla:g2-controller` is a single-request controller for the simulated G2
+kitchen. It requires a π0.5 policy trained with the G2 relative base pose layout.
+The controller checks the ordered channel names from `meta/info.json` before inference.
+The policy's `specs` response includes both `state_names` and `action_names` when available.
+
+Configure the following attributes on a generic service and point it at your policy.
+
+```json
+{"policy_service": "g2-pi05", "enable_motion": false}
+```
+
+The simulator must provide `arm-left`, `arm-right`, `body`, `head`, `gripper-left`,
+`gripper-right`, `odometry`, `camera-mouth`, `camera-left-hand` and `camera-right-hand`.
+The controller fits the head and wrist views into 224 × 224 images with top and left
+padding. The 26 state channels contain seven left joints, left jaw closure, seven
+right joints, right jaw closure, five body joints, three head joints, forward speed
+and yaw rate. Units are radians, normalized closure, m/s and rad/s.
+
+Send `{"command":"predict","task":"Pick up the red block with the left hand and set it back down."}`
+to read a fresh observation and return `state.values`, `actions.rows` and `executed`.
+Each of the 20 predictions retains the first 24 channels and replaces the two
+velocity channels with relative forward, left and yaw offsets (m, m, rad).
+Base predictions are returned for inspection only. The base stays parked.
+
+To test motion in the simulator, set `enable_motion` to `true`. This also requires
+`builtin` Motion, `base`, `world-state` with a `block` prop, `room`, `kitchen`,
+`capture-session` and `navigation`. Start with the robot positioned at the table,
+capture off and navigation idle.
+
+```json
+{"command":"step","task":"Pick up the red block with the left hand and set it back down.","steps":5}
+```
+
+Each call infers from live observations and requests one Motion plan for both arms,
+body and head. It uses at most `steps` rows (1–20, default 5), stopping at the first
+gripper transition across 0.5. Motion receives scene obstacles and contact allowances
+for each gripper's own mounting flange and finger pads against the block. A rejected
+plan ends the call before gripper actuation. After a successful plan the controller
+applies any jaw transition with `grab` or `open`. Check the returned `executed` row
+count and observe the result before issuing another step. Execution follows Motion's
+timing. No background loop runs. `{"command":"status"}` reports availability and
+`{"command":"reset"}` resets policy history without moving the robot.
 
 ## Controller
 

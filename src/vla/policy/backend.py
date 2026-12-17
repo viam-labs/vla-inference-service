@@ -57,6 +57,7 @@ class PolicySpecs:
     # uses the names to infer its wiring (vla.controller.wiring).
     fps: float | None = None
     state_names: list[str] | None = None
+    action_names: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         # dataclasses.asdict rather than hand-enumerating fields: a field
@@ -67,7 +68,7 @@ class PolicySpecs:
 
 
 def read_dataset_info(checkpoint_dir) -> dict[str, Any]:
-    """`fps` and `state_names` from the meta/info.json the training script ships, else {}.
+    """`fps`, `state_names` and `action_names` from the meta/info.json the training script ships, else {}.
 
     Only keys actually present are returned, so the caller can splat this into PolicySpecs.
     """
@@ -82,6 +83,9 @@ def read_dataset_info(checkpoint_dir) -> dict[str, Any]:
         names = info.get("features", {}).get("observation.state", {}).get("names")
         if isinstance(names, list):
             out["state_names"] = [str(n) for n in names]
+        actions = info.get("features", {}).get("action", {}).get("names")
+        if isinstance(actions, list):
+            out["action_names"] = [str(n) for n in actions]
     except (ValueError, TypeError, AttributeError) as exc:
         raise ConfigError(f"{path}: malformed dataset info ({exc})") from exc
     return out
