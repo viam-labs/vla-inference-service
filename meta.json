@@ -26,6 +26,12 @@
       "model": "viam-labs:vla:controller",
       "short_description": "Observation-inference-actuation loop driving a Viam arm",
       "markdown_link": "README.md#controller"
+    },
+    {
+      "api": "rdk:service:generic",
+      "model": "viam-labs:vla:g2-controller",
+      "short_description": "Bounded tabletop inference and motion for a simulated G2",
+      "markdown_link": "README.md#g2-controller"
     }
   ],
   "entrypoint": "./run.sh",
