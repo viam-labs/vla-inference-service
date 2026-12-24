@@ -414,7 +414,8 @@ backoff for up to `policy_ready_timeout_s`.
 | `smooth_rows` | odd integer, or 0 | `7`, `0` under `delta-ee` | Rows in the zero-phase quadratic (Savitzky–Golay) filter applied to each chunk as it lands. Removes tick-to-tick jitter in the policy's output without adding lag. `0` turns it off. See [Execution timing](#execution-timing). |
 | `starvation_grace_ticks` | integer | `3` | How many consecutive bad ticks the loop tolerates before halting. Counts consecutive tick *failures* (when `stop_on_error` is `false`) and, under `delta-ee`, consecutive `move_to_position` refusals. Waiting for a chunk is never fatal and never counted here; see `starved_ticks`. |
 | `policy_ready_timeout_s` | integer | `600` | How long, in the background, `start` waits for a cold policy before giving up. |
-| `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Raise it for a slow policy. |
+| `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Also bounds each subtask prediction of a [self-driven](#self-driven-runs) run. Raise it for a slow policy. |
+| `subtask_interval_s` | number, > 0 | `3` | [Self-driven](#self-driven-runs) runs only: seconds from one subtask prediction finishing to the next starting. |
 | `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
 | `state_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit of the state vector sent to the policy. `"normalized"` is not yet supported — see [Limitations](#limitations). Under `delta-ee` this is per-segment; see [Units](#units). |
 | `action_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit the policy's action is expressed in. Per-segment under `delta-ee`. |
@@ -642,6 +643,60 @@ ready or for the arm to move, so poll `status` to see what actually happened.
 
 `task` is optional and overrides the configured default for this run.
 
+`self_driven` (boolean, default `false`) makes `task` the goal and has the policy write the
+instruction: see [Self-driven runs](#self-driven-runs).
+
+```json
+{ "command": "start", "task": "tidy the table", "self_driven": true }
+```
+
+#### `set_instruction`
+
+Replaces the task text `infer` is sent, for a person or an outside planner to steer a run.
+Valid while a run is `waiting_for_policy` or `running`, self-driven or not; `text` must be a
+non-blank string. In a self-driven run it also suspends the policy's own predictions, and one
+already in flight is discarded.
+
+```json
+{ "command": "set_instruction", "text": "put the cup down" }
+```
+
+```json
+{ "ok": true }
+```
+
+The next `infer` carries the new text. Actions already planned or in flight for the old one
+still play out through the usual chunk overlap; the arm is neither held nor flushed.
+
+#### `resume_self_driven`
+
+Hands a run started with `self_driven` back to the policy, which predicts at once from the
+original goal. The `set_instruction` text stays in use until that prediction lands.
+
+```json
+{ "command": "resume_self_driven" }
+```
+
+```json
+{ "ok": true }
+```
+
+#### Self-driven runs
+
+The policy's [`specs.supports_subtasks`](#specs) must be true. The controller asks it for a
+subtask with [`next_subtask`](#next_subtask) before anything moves, sends that text as `infer`'s
+task, then asks again every `subtask_interval_s` in the background, so predictions never block a
+tick.
+
+- `start` returns before the policy is ready, so an unsupported policy or a failed first
+  prediction shows up as `state: "error"` with the reason in `last_error`, not as an error
+  reply to `start`. The arm is not moved.
+- A later failure (an error, an empty reply, or no answer within `inference_timeout_s`) keeps the
+  current instruction, counts in `subtask_failures`, sets `last_error`, and the run goes on. It
+  does so however many fail in a row, so watch `instruction_age_s`.
+- The policy runs one model call at a time, so an `infer` sent during a prediction waits for it.
+  If that shows up as `starved_ticks` or a `sequential` `regime`, raise `subtask_interval_s`.
+
 #### `stop`
 
 Halts the loop. The arm stays where it is.
@@ -678,7 +733,13 @@ The one command to watch while a loop runs.
   "arm_write": "setpoint",
   "stream_interp": "linear",
   "stream_points_sent": 0,
-  "last_error": ""
+  "last_error": "",
+  "goal": "tidy the table",
+  "instruction": "pick up the cup",
+  "instruction_source": "policy",
+  "instruction_age_s": 1.4,
+  "self_driven": true,
+  "subtask_failures": 0
 }
 ```
 
@@ -717,6 +778,15 @@ What to read it for:
   for a chunk is not counted; see `starved_ticks`.
 - `last_error` — non-empty after a failed tick, even when `stop_on_error` is `false` and
   the loop kept going.
+- `goal` — the task text given to `start` (or the configured `task`).
+- `instruction` — the task `infer` is being sent now.
+- `instruction_source` — who set it: `task` (`start`), `policy` (a subtask prediction) or
+  `command` (`set_instruction`). Empty, like `goal` and `instruction`, before the first run.
+- `instruction_age_s` — seconds since it was last set. A prediction that repeats the current
+  text resets it.
+- `self_driven` — whether the policy is choosing the instruction: `false` on a plain run, and
+  from `set_instruction` until `resume_self_driven`.
+- `subtask_failures` — failed subtask predictions after the first, this run.
 - `arm_write` — `"setpoint"` or `"stream"`, echoing the configured value.
 - `stream_interp` — `"linear"` or `"cubic"`, echoing the configured value (labels A/B runs).
 - `stream_points_sent` — cumulative `TrajectoryPoint`s sent under `arm_write: "stream"`;

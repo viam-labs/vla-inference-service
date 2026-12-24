@@ -657,6 +657,8 @@ class ControllerConfig:
     # DoCommand timeout, so without it a hung policy hangs the controller.
     # Configurable: a slow policy (diffusion on a small GPU) may need more.
     inference_timeout_s: float = 30.0
+    # Self-driven runs: seconds from one subtask prediction finishing to the next.
+    subtask_interval_s: float = 3.0
     # Bound on one per-tick arm or gripper RPC. A read that exceeds it skips the
     # tick (counted toward starvation_grace_ticks); a move or write is fatal.
     # parse() defaults it to max(2, 10/fps), or max(5, 10/fps) under delta-ee
@@ -866,6 +868,7 @@ class ControllerConfig:
             return value
 
         inference_timeout_s = positive("inference_timeout_s", 30.0)
+        subtask_interval_s = positive("subtask_interval_s", 3.0)
         # move_to_position runs the arm's motion planner and a do_command
         # gripper's "set" may block until the jaws stop; both are slow on a
         # healthy machine, so their floor is higher.
@@ -884,6 +887,7 @@ class ControllerConfig:
             blend_s=0.0 if delta_ee else 2.0 / fps,
             margin_s=2.0 / fps,
             inference_timeout_s=inference_timeout_s,
+            subtask_interval_s=subtask_interval_s,
             rpc_timeout_s=rpc_timeout_s,
             smooth_rows=smooth_rows,
             starvation_grace_ticks=as_int(

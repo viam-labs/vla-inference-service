@@ -41,6 +41,11 @@ physical motion, so there is no "skip and try again next tick" that would be
 safe. Skipping a tick is exactly the loop's ordinary next iteration; there is
 no retry counter or backoff.
 
+In a self-driven run the policy also writes the task it is sent: one subtask
+prediction before anything moves, then more from a background task beside the
+loop, so none blocks a tick. A failed first prediction fails the run; a later
+one keeps the current instruction.
+
 ``stop_on_error=False`` is bounded: ``starvation_grace_ticks`` caps
 *consecutive* tick failures, and more than that in a row stops the arm and
 halts regardless of ``stop_on_error``, so a deployment that opts out of
@@ -79,6 +84,7 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.generic import Generic
 from viam.utils import struct_to_dict
 
+from ..config_util import as_bool
 from ..wire import decode_matrix, encode_vector
 from .config import (
     DELTA_EE,
@@ -93,8 +99,9 @@ from .config import (
 from .ee_pose import Limbs
 from .gripper import GripperAdapter, GripperWriter, NoGripper, make_gripper_adapter
 from .inference_loop import InferenceLoop
+from .instruction import Instruction
 from .joint_limbs import JointLimbs
-from .observation import ObservationBuilder, pose_state_from_proto
+from .observation import Observation, ObservationBuilder, pose_state_from_proto
 from .pose import orientation_vector, state_compose, state_rotation
 from .reference_buffer import ReferenceBuffer
 from .safety import CartesianSafetyLayer, SafetyLayer
@@ -223,7 +230,10 @@ class VLAController(Generic, EasyResource):
         self._state = "idle"
         self._last_error: str | None = None
         self._task: asyncio.Task | None = None
-        self._active_task_text = ""
+        self._instruction = self._new_instruction()
+        # Set while the loop runs, which is when subtasks are refreshed.
+        self._builder: ObservationBuilder | None = None
+        self._refresh: asyncio.Task | None = None
         self._safety: SafetyLayer | None = None
         self._specs: dict[str, Any] | None = None
         # (round_trip_s, server_s | None, compute_s | None) per inference, most
@@ -265,6 +275,9 @@ class VLAController(Generic, EasyResource):
         # Set it before start: the buffer, the inference loop and the tick
         # schedule all read it.
         self._clock = time.perf_counter
+
+    def _new_instruction(self) -> Instruction:
+        return Instruction(clock=lambda: self._clock())
 
     @classmethod
     def new(cls, config: ServiceConfig, dependencies: Mapping[Any, ResourceBase]) -> Self:
@@ -316,6 +329,7 @@ class VLAController(Generic, EasyResource):
         self._starved_ticks = 0
         self._obs_gaps = []
         self._schedule = None
+        self._instruction = self._new_instruction()
         self._state = "idle"
         self._last_error = None
         self._log_velocity_budget()
@@ -391,6 +405,10 @@ class VLAController(Generic, EasyResource):
         if name == "stop":
             await self._stop()
             return {"ok": True}
+        if name == "set_instruction":
+            return self._set_instruction(command)
+        if name == "resume_self_driven":
+            return self._resume_self_driven()
         if name == "status":
             return self._status()
         if name == "trace":
@@ -456,6 +474,12 @@ class VLAController(Generic, EasyResource):
                 else self._stream.points_sent if self._stream is not None else self._stream_points_sent
             ),
             "last_error": self._last_error or "",
+            "goal": self._instruction.goal,
+            "instruction": self._instruction.text,
+            "instruction_source": self._instruction.source,
+            "instruction_age_s": self._instruction.age_s(),
+            "self_driven": self._instruction.self_driven,
+            "subtask_failures": self._instruction.failures,
         }
 
     async def _start(self, command: Mapping[str, Any]) -> dict[str, Any]:
@@ -472,9 +496,10 @@ class VLAController(Generic, EasyResource):
         if self._task and not self._task.done():
             raise RuntimeError("already running")
         assert self._cfg is not None
-        self._active_task_text = command.get("task") or self._cfg.task
-        if not self._active_task_text:
+        goal = command.get("task") or self._cfg.task
+        if not goal:
             raise ValueError("no task instruction: pass 'task' or configure a default")
+        self._instruction.begin(goal, as_bool(command.get("self_driven", False), "self_driven"))
         self._last_error = None
         # A restart must not report the *previous* run's telemetry as live:
         # without this, status would show yesterday's measured_fps/
@@ -500,6 +525,34 @@ class VLAController(Generic, EasyResource):
         # exceed the deadline most DoCommand callers use, so the "still
         # loading" error would never reach anyone.
         self._task = asyncio.create_task(self._run())
+        return {"ok": True}
+
+    def _require_run(self, name: str) -> None:
+        # A run being stopped or halted by an error still has a task for a moment.
+        task = self._task
+        if (
+            task is None
+            or task.done()
+            or task.cancelling()
+            or self._state not in ("waiting_for_policy", "running")
+        ):
+            raise RuntimeError(f"{name}: nothing is running")
+
+    def _set_instruction(self, command: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_run("set_instruction")
+        text = command.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("set_instruction needs 'text', a non-blank string")
+        self._instruction.command(text)
+        self._cancel_refresh()
+        return {"ok": True}
+
+    def _resume_self_driven(self) -> dict[str, Any]:
+        self._require_run("resume_self_driven")
+        if not self._instruction.started_self_driven:
+            raise RuntimeError("resume_self_driven: this run was not started with self_driven")
+        self._instruction.resume()
+        self._restart_refresh(0.0)
         return {"ok": True}
 
     async def _stop(self) -> None:
@@ -541,6 +594,8 @@ class VLAController(Generic, EasyResource):
             self._state = "stopped"
 
     def _stop_loop_sync(self) -> None:
+        self._cancel_refresh()
+        self._instruction.end()
         if self._task and not self._task.done():
             self._task.cancel()
 
@@ -863,6 +918,8 @@ class VLAController(Generic, EasyResource):
         try:
             specs = await self._await_policy()
             self._specs = dict(specs)
+            if self._instruction.started_self_driven and not specs.get("supports_subtasks"):
+                raise RuntimeError("self_driven: the policy cannot generate subtasks")
 
             ee_pose = cfg.action_space == EE_POSE
             joint_limbs = cfg.action_space == JOINTS and bool(cfg.limbs)
@@ -1001,6 +1058,8 @@ class VLAController(Generic, EasyResource):
                 capture_s=(n_obs - 1) / cfg.fps,
             )
 
+            await self._first_subtask(builder)
+
             # One full round trip before motion, its chunk discarded. The policy's
             # own warm-up feeds synthetic input straight to the model, so the
             # first real request still pays first camera frames, image encoding,
@@ -1025,13 +1084,21 @@ class VLAController(Generic, EasyResource):
                 if ee_pose or joint_limbs:
                     await limbs.start()
                 self._state = "running"
+                self._builder = builder
+                # A resume during the warm-up is still owed its prediction.
+                self._restart_refresh(
+                    0.0 if self._instruction.awaiting_prediction else cfg.subtask_interval_s
+                )
                 await self._loop(inference, self._buffer, gripper)
             finally:
                 # Every way out of the loop -- a failure, a stop, a reconfigure --
                 # cancels a request poll() fired, which is not on this task's call
                 # stack. The local reference matters: reconfigure clears
                 # self._inference before this cancelled task gets to run.
-                await inference.close()
+                try:
+                    await self._close_refresh()
+                finally:
+                    await inference.close()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1045,6 +1112,82 @@ class VLAController(Generic, EasyResource):
             self._drop_gripper_writes()
             await self._safe_stop_arm()
 
+    @staticmethod
+    def _wire_observation(obs: Observation) -> tuple[dict[str, Any], Any]:
+        """`images` and `state` as `infer` and `next_subtask` both take them."""
+        if obs.history:
+            images = {k: [f.images[k] for f in obs.history] for k in obs.images}
+            return images, [encode_vector(f.state) for f in obs.history]
+        return obs.images, encode_vector(obs.state)
+
+    async def _next_subtask(self, builder: ObservationBuilder) -> str:
+        """Ask the policy for the next subtask towards the goal, within inference_timeout_s."""
+
+        async def ask() -> Any:
+            images, state = self._wire_observation(await builder.build())
+            return await self._resource(self._cfg.policy_service).do_command(
+                {"command": "next_subtask", "images": images, "state": state, "goal": self._instruction.goal}
+            )
+
+        out = await _bounded(ask(), self._cfg.inference_timeout_s, "next_subtask")
+        text = out.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError(f"next_subtask returned an empty or non-string text: {text!r}")
+        return text
+
+    async def _first_subtask(self, builder: ObservationBuilder) -> None:
+        """Get a self-driven run its first instruction before anything moves.
+
+        A prediction overtaken by set_instruction or resume_self_driven is
+        dropped, its failure included; after a resume, ask again.
+        """
+        instruction = self._instruction
+        while instruction.awaiting_prediction:
+            token = instruction.token()
+            try:
+                text = await self._next_subtask(builder)
+            except Exception as exc:
+                if instruction.token() == token:
+                    raise RuntimeError(f"first subtask prediction failed: {exc}") from exc
+            else:
+                instruction.accept(text, token)
+
+    async def _refresh_subtasks(self, builder: ObservationBuilder, delay_s: float) -> None:
+        """Replace the instruction every subtask_interval_s, beside the control loop."""
+        instruction = self._instruction
+        while True:
+            await asyncio.sleep(delay_s)
+            delay_s = self._cfg.subtask_interval_s
+            token = instruction.token()
+            try:
+                text = await self._next_subtask(builder)
+            except Exception as exc:  # noqa: BLE001
+                # The arm is mid-task: keep the instruction it has rather than stop.
+                if instruction.fail(token):
+                    self._last_error = f"next_subtask failed: {exc}"
+                    LOGGER.warning("%s; keeping the instruction %r", self._last_error, instruction.text)
+            else:
+                instruction.accept(text, token)
+
+    def _restart_refresh(self, delay_s: float) -> None:
+        """Drop any refresh under way; start over if the loop is running and self-driven."""
+        self._cancel_refresh()
+        if self._builder is not None and self._instruction.self_driven:
+            self._refresh = asyncio.create_task(self._refresh_subtasks(self._builder, delay_s))
+
+    def _cancel_refresh(self) -> None:
+        if self._refresh is not None:
+            self._refresh.cancel()
+
+    async def _close_refresh(self) -> None:
+        self._builder = None
+        self._instruction.end()
+        self._cancel_refresh()
+        task, self._refresh = self._refresh, None
+        if task is not None:
+            # wait(), not await: it never swallows a cancellation of the caller.
+            await asyncio.wait({task})
+
     async def _infer(self, builder: ObservationBuilder) -> tuple[np.ndarray, float]:
         """One observation in, one postprocessed chunk and its t_obs out.
 
@@ -1054,16 +1197,13 @@ class VLAController(Generic, EasyResource):
         obs = await builder.build()
         self._seq += 1
         self._obs_gaps = list(obs.gaps)
-        if obs.history:
-            images = {k: [f.images[k] for f in obs.history] for k in obs.images}
-            state: Any = [encode_vector(f.state) for f in obs.history]
-        else:
-            images, state = obs.images, encode_vector(obs.state)
+        images, state = self._wire_observation(obs)
         payload: dict[str, Any] = {
             "command": "infer",
             "images": images,
             "state": state,
-            "task": self._active_task_text,
+            # Read at send time, so a change made while observing is not missed.
+            "task": self._instruction.text,
             "seq": self._seq,
             "t_obs": obs.t_obs,
         }

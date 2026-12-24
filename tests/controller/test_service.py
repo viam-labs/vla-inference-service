@@ -23,6 +23,7 @@ import time
 import dataclasses
 import logging
 import math
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -39,6 +40,7 @@ from tests.fakes import (
     UnstreamableArm,
     default_pose,
 )
+from tests.smoothness import run_virtual
 from vla.controller.config import DEFAULT_ARM_MOVE_EXTRA
 from vla.controller.service import VLAController
 from vla.controller.trajectory import interpolate
@@ -3528,3 +3530,409 @@ async def test_fps_mismatch_only_warns(caplog):
     assert "trained at 30" in caplog.text
     assert svc._cfg.fps == 50.0
     await svc.do_command({"command": "stop"})
+
+
+# ---------------------------------------------------------------------------
+# Goal, instruction and self-driven mode
+# ---------------------------------------------------------------------------
+
+
+class _SubtaskPolicy(FakePolicyClient):
+    """Adds `next_subtask`: replies are taken in order, the last one repeating.
+
+    An Exception reply is raised. Calls numbered in `hold` (from 1) wait for
+    `release`; `cancelled` counts the ones cancelled while waiting.
+    """
+
+    def __init__(self, *replies, supports=True, hold=(), **kw):
+        super().__init__(**kw)
+        self.replies = list(replies or ["pick up the cup"])
+        self.supports = supports
+        self.hold = set(hold)
+        self.release = asyncio.Event()
+        self.asked: list[dict] = []
+        self.asked_at: list[float] = []
+        self.cancelled = 0
+        self.tasks: list[str] = []
+
+    async def do_command(self, command, **kwargs):
+        name = command.get("command")
+        if name == "specs":
+            return {**await super().do_command(command), "supports_subtasks": self.supports}
+        if name == "infer":
+            self.tasks.append(command["task"])
+        if name == "next_subtask":
+            self.asked.append(dict(command))
+            self.asked_at.append(asyncio.get_running_loop().time())
+            reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+            if len(self.asked) in self.hold:
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    self.cancelled += 1
+                    raise
+            if isinstance(reply, Exception):
+                raise reply
+            return {"text": reply, "compute_s": 0.001, "server_s": 0.001}
+        return await super().do_command(command, **kwargs)
+
+
+async def _self_driven(policy, *, interval=60.0, config=None, arm=None, goal="tidy up", **timing):
+    arm = arm or FakeArm(positions=[0.0] * 6)
+    svc = _svc(config=config, deps=_deps(policy=policy, arm=arm), subtask_interval_s=interval, **timing)
+    await svc.do_command({"command": "start", "task": goal, "self_driven": True})
+    return svc, arm
+
+
+async def _status(svc):
+    return await svc.do_command({"command": "status"})
+
+
+async def _wait_for_infers(policy, n=2):
+    target = len(policy.tasks) + n
+    await _wait_until(lambda: len(policy.tasks) >= target, f"{n} more infers")
+
+
+async def test_plain_start_sends_the_same_infer_and_never_asks_for_a_subtask():
+    policy = _SubtaskPolicy()
+    svc = _svc(deps=_deps(policy=policy), subtask_interval_s=0.01)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_infers(policy, 4)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert policy.asked == []
+    assert set(policy.last_infer) == {"command", "images", "state", "task", "seq", "t_obs"}
+    assert set(policy.tasks) == {"t"}
+    assert (status["goal"], status["instruction"], status["instruction_source"]) == ("t", "t", "task")
+    assert status["self_driven"] is False and status["subtask_failures"] == 0
+    assert status["instruction_age_s"] > 0
+
+
+async def test_status_instruction_fields_before_any_run():
+    status = await _status(_svc())
+    assert (status["goal"], status["instruction"], status["instruction_source"]) == ("", "", "")
+    assert status["instruction_age_s"] == 0.0 and status["self_driven"] is False
+    assert status["subtask_failures"] == 0
+
+
+async def test_self_driven_predicts_before_anything_moves_and_infers_with_the_subtask():
+    policy = _SubtaskPolicy("pick up the cup", hold={1})
+    svc, arm = await _self_driven(policy)
+    await _wait_until(lambda: policy.asked, "the first next_subtask")
+    await asyncio.sleep(0.05)
+    assert arm.moves == [] and policy.infer_calls == 0
+    assert (await _status(svc))["state"] == "waiting_for_policy"
+    policy.release.set()
+    await _wait_for_first_move(arm)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert set(policy.tasks) == {"pick up the cup"}
+    asked = policy.asked[0]
+    assert set(asked) == {"command", "images", "state", "goal"}
+    assert asked["goal"] == "tidy up"
+    assert set(asked["images"]) == set(policy.last_infer["images"])
+    assert asked["state"] == policy.last_infer["state"]
+    assert (status["goal"], status["instruction"], status["instruction_source"]) == (
+        "tidy up", "pick up the cup", "policy")
+    assert status["self_driven"] is True
+    assert len(policy.asked) == 1
+
+
+async def test_refreshes_come_an_interval_apart():
+    """On a virtual clock, so the spacing is exact and the test does not wait it out."""
+    policy = _SubtaskPolicy("a", "b", "c", "d")
+
+    async def session():
+        svc = _svc(deps=_deps(policy=policy), subtask_interval_s=5.0)
+        svc._clock = asyncio.get_running_loop().time
+        await svc.do_command({"command": "start", "task": "tidy up", "self_driven": True})
+        await asyncio.sleep(12.0)
+        status = await _status(svc)
+        await svc.do_command({"command": "stop"})
+        return status
+
+    async def inline(fn, /, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    def run():
+        with patch("vla.controller.observation.to_thread", inline):
+            return run_virtual(session())
+
+    status = await asyncio.to_thread(run)
+    assert np.diff(policy.asked_at) == pytest.approx([5.0, 5.0], abs=0.01)
+    assert status["instruction"] == "c"
+    assert status["instruction_age_s"] == pytest.approx(2.0, abs=0.01)
+
+
+async def test_set_instruction_takes_over_until_resumed():
+    policy = _SubtaskPolicy("first", "second")
+    svc, _ = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) >= 2, "a refresh")
+    assert await svc.do_command({"command": "set_instruction", "text": "put it down"}) == {"ok": True}
+    calls, sent = len(policy.asked), len(policy.tasks)
+    await _wait_until(lambda: len(policy.tasks) >= sent + 5, "infers with the command")
+    await asyncio.sleep(0.1)
+    assert len(policy.asked) == calls
+    assert set(policy.tasks[sent:]) == {"put it down"}
+    status = await _status(svc)
+    assert (status["instruction"], status["instruction_source"], status["self_driven"]) == (
+        "put it down", "command", False)
+    await svc.do_command({"command": "stop"})
+
+
+async def test_resume_self_driven_predicts_at_once_from_the_original_goal():
+    policy = _SubtaskPolicy("first", "second")
+    svc, _ = await _self_driven(policy, interval=60.0)
+    await _wait_for_state(svc, "running")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    assert await svc.do_command({"command": "resume_self_driven"}) == {"ok": True}
+    await _wait_until(lambda: len(policy.asked) == 2, "an immediate prediction")
+    await _wait_until(lambda: policy.tasks and policy.tasks[-1] == "second", "the new subtask in an infer")
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert policy.asked[1]["goal"] == "tidy up"
+    assert (status["instruction_source"], status["self_driven"]) == ("policy", True)
+
+
+async def test_a_refresh_in_flight_at_set_instruction_is_discarded():
+    policy = _SubtaskPolicy("first", "stale", hold={2})
+    svc, _ = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    policy.release.set()
+    await _wait_for_infers(policy, 3)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert "stale" not in policy.tasks
+    assert status["instruction"] == "put it down"
+
+
+async def test_set_instruction_during_the_first_prediction_discards_it():
+    policy = _SubtaskPolicy("stale", hold={1})
+    svc, arm = await _self_driven(policy)
+    await _wait_until(lambda: policy.asked, "the first next_subtask")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    policy.release.set()
+    await _wait_for_first_move(arm)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert set(policy.tasks) == {"put it down"}
+    assert status["instruction_source"] == "command"
+    assert len(policy.asked) == 1
+
+
+async def test_resume_during_the_first_prediction_still_predicts_before_moving():
+    policy = _SubtaskPolicy("stale", "fresh", hold={1})
+    svc, arm = await _self_driven(policy)
+    await _wait_until(lambda: policy.asked, "the first next_subtask")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    await svc.do_command({"command": "resume_self_driven"})
+    policy.release.set()
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert set(policy.tasks) == {"fresh"}
+
+
+async def test_set_instruction_while_waiting_for_the_policy_is_used_by_the_first_infer():
+    policy = _SubtaskPolicy(state="loading")
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=policy, arm=arm))
+    await svc.do_command({"command": "start", "task": "t"})
+    await svc.do_command({"command": "set_instruction", "text": "other"})
+    policy.state = "ready"
+    await _wait_for_first_move(arm)
+    await svc.do_command({"command": "stop"})
+    assert set(policy.tasks) == {"other"}
+    assert policy.asked == []
+
+
+async def test_stop_during_a_prediction_then_start_never_shows_the_old_text():
+    policy = _SubtaskPolicy("first", "old", "new", hold={2})
+    svc, arm = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    await svc.do_command({"command": "stop"})
+    assert policy.cancelled == 1
+    policy.release.set()
+    sent = len(policy.tasks)
+    await svc.do_command({"command": "start", "task": "again", "self_driven": True})
+    await _wait_for_infers(policy, 3)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert "old" not in policy.tasks
+    assert policy.tasks[sent] == "new"
+    assert status["goal"] == "again"
+
+
+@pytest.mark.parametrize(
+    "policy, reason",
+    [
+        (dict(supports=False), "cannot generate subtasks"),
+        (dict(replies=[RuntimeError("generation exploded")]), "generation exploded"),
+        (dict(replies=["  "]), "empty"),
+        (dict(hold={1}), "did not return within"),
+    ],
+    ids=["unsupported", "fails", "blank", "hangs"],
+)
+async def test_no_first_subtask_is_an_error_without_moving(policy, reason):
+    policy = _SubtaskPolicy(*policy.pop("replies", ()), **policy)
+    svc, arm = await _self_driven(policy, inference_timeout_s=0.1)
+    status = await _wait_for_state(svc, "error")
+    assert reason in status["last_error"]
+    assert arm.moves == [] and policy.infer_calls == 0
+
+
+@pytest.mark.parametrize("reply", [RuntimeError("generation exploded"), "", None], ids=["raises", "blank", "none"])
+async def test_a_failed_refresh_keeps_the_instruction_and_the_run(reply):
+    policy = _SubtaskPolicy("first", reply, "third", hold={3})
+    svc, _ = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 3, "the refresh after the failed one")
+    await _wait_for_infers(policy, 3)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running"
+    assert status["instruction"] == "first" and status["subtask_failures"] == 1
+    assert "next_subtask" in status["last_error"]
+    assert set(policy.tasks) == {"first"}
+
+
+async def test_a_hung_refresh_does_not_hold_up_the_ticks_and_counts_as_a_failure():
+    policy = _SubtaskPolicy("first", hold={2, 3, 4, 5, 6, 7, 8})
+    svc, arm = await _self_driven(policy, interval=0.02, inference_timeout_s=0.2)
+    await _wait_until(lambda: len(policy.asked) == 2, "a hung refresh")
+    moves = len(arm.moves)
+    await _wait_until(lambda: len(arm.moves) >= moves + 4, "ticks during the refresh")
+    assert policy.cancelled == 0
+    await _wait_until(lambda: svc._instruction.failures >= 1, "the refresh to time out")
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running" and status["instruction"] == "first"
+
+
+@pytest.mark.parametrize("way_out", ["stop", "close", "reconfigure", "error"])
+async def test_every_way_out_of_a_run_cancels_the_refresh(way_out):
+    policy = _SubtaskPolicy("first", hold={2})
+    svc, arm = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    if way_out == "stop":
+        await svc.do_command({"command": "stop"})
+    elif way_out == "close":
+        await svc.close()
+    elif way_out == "reconfigure":
+        svc.reconfigure(_config(), svc._deps)
+    else:
+        arm.fail_next_move = True
+        await _wait_for_state(svc, "error")
+    await _wait_until(lambda: policy.cancelled == 1, "the refresh to be cancelled")
+    await asyncio.sleep(0.1)
+    assert len(policy.asked) == 2
+    with pytest.raises(RuntimeError, match="nothing is running"):
+        await svc.do_command({"command": "set_instruction", "text": "x"})
+
+
+async def test_commands_are_refused_while_a_stop_is_in_progress():
+    policy = _SubtaskPolicy("first")
+    arm = StalledArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=policy, arm=arm), rpc_timeout_s=0.2, subtask_interval_s=0.02)
+    await svc.do_command({"command": "start", "task": "tidy up", "self_driven": True})
+    await _wait_for_state(svc, "running")
+    stopping = asyncio.create_task(svc.do_command({"command": "stop"}))
+    await asyncio.sleep(0)
+    with pytest.raises(RuntimeError, match="nothing is running"):
+        await svc.do_command({"command": "resume_self_driven"})
+    await stopping
+
+
+@pytest.mark.parametrize(
+    "command",
+    [{"command": "set_instruction", "text": "x"}, {"command": "resume_self_driven"}],
+    ids=["set_instruction", "resume"],
+)
+async def test_instruction_commands_are_refused_when_nothing_is_running(command):
+    svc = _svc()
+    with pytest.raises(RuntimeError, match="nothing is running"):
+        await svc.do_command(command)
+    await svc.do_command({"command": "start", "task": "t"})
+    await svc.do_command({"command": "stop"})
+    with pytest.raises(RuntimeError, match="nothing is running"):
+        await svc.do_command(command)
+    assert (await _status(svc))["instruction"] == "t"
+
+
+@pytest.mark.parametrize("extra", [{}, {"text": ""}, {"text": "  \n"}, {"text": 3.0}, {"text": None}])
+async def test_set_instruction_refuses_blank_or_non_string_text(extra):
+    policy = _SubtaskPolicy("first")
+    svc, _ = await _self_driven(policy)
+    await _wait_for_state(svc, "running")
+    with pytest.raises(ValueError, match="text"):
+        await svc.do_command({"command": "set_instruction", **extra})
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert (status["instruction"], status["self_driven"]) == ("first", True)
+
+
+async def test_resume_is_refused_on_a_run_that_was_not_started_self_driven():
+    policy = _SubtaskPolicy()
+    svc = _svc(deps=_deps(policy=policy))
+    await svc.do_command({"command": "start", "task": "t"})
+    await svc.do_command({"command": "set_instruction", "text": "other"})
+    with pytest.raises(RuntimeError, match="self_driven"):
+        await svc.do_command({"command": "resume_self_driven"})
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert (status["instruction"], status["instruction_source"], status["self_driven"]) == ("other", "command", False)
+
+
+@pytest.mark.parametrize("value", ["true", 1.0, None])
+async def test_a_non_boolean_self_driven_starts_nothing(value):
+    svc = _svc()
+    with pytest.raises(ValueError, match="self_driven"):
+        await svc.do_command({"command": "start", "task": "t", "self_driven": value})
+    status = await _status(svc)
+    assert status["state"] == "idle" and status["goal"] == ""
+
+
+async def test_an_overtaken_first_prediction_that_fails_does_not_fail_the_run():
+    policy = _SubtaskPolicy(RuntimeError("generation exploded"), hold={1})
+    svc, arm = await _self_driven(policy)
+    await _wait_until(lambda: policy.asked, "the first next_subtask")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    policy.release.set()
+    await _wait_for_first_move(arm)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert status["state"] == "running" and status["subtask_failures"] == 0
+    assert set(policy.tasks) == {"put it down"}
+
+
+async def test_resume_during_the_warm_up_predicts_as_soon_as_the_loop_runs():
+    class HeldWarmUp(_SubtaskPolicy):
+        warm = asyncio.Event()
+
+        async def do_command(self, command, **kwargs):
+            out = await super().do_command(command, **kwargs)
+            if command.get("command") == "infer" and len(self.tasks) == 1:
+                await self.warm.wait()
+            return out
+
+    policy = HeldWarmUp("first", "second")
+    svc, _ = await _self_driven(policy, interval=60.0)
+    await _wait_until(lambda: policy.tasks, "the warm-up")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    await svc.do_command({"command": "resume_self_driven"})
+    policy.warm.set()
+    await _wait_until(lambda: len(policy.asked) == 2, "the owed prediction")
+    await svc.do_command({"command": "stop"})
+
+
+@pytest.mark.parametrize("way_out", ["stop", "error"])
+async def test_the_end_of_a_run_refuses_predictions_asked_during_it(way_out):
+    policy = _SubtaskPolicy("first")
+    svc, arm = await _self_driven(policy)
+    await _wait_for_state(svc, "running")
+    token = svc._instruction.token()
+    if way_out == "stop":
+        await svc.do_command({"command": "stop"})
+    else:
+        arm.fail_next_move = True
+        await _wait_for_state(svc, "error")
+    assert not svc._instruction.accept("late", token)
