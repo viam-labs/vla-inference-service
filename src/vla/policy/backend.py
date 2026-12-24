@@ -57,6 +57,8 @@ class PolicySpecs:
     # uses the names to infer its wiring (vla.controller.wiring).
     fps: float | None = None
     state_names: list[str] | None = None
+    # Whether `generate_subtask` works: a language head and a recipe to prompt it with.
+    supports_subtasks: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         # dataclasses.asdict rather than hand-enumerating fields: a field

@@ -48,9 +48,9 @@ def _load_queue() -> asyncio.Lock:
     return _LOAD_QUEUES.setdefault(asyncio.get_running_loop(), asyncio.Lock())
 
 
-def _predict(backend: Any, *args: Any) -> Any:
+def _locked(call: Callable[..., Any], *args: Any) -> Any:
     with _LOAD_LOCK:
-        return backend.predict_chunk(*args)
+        return call(*args)
 
 
 def _require_dict(value: Any, field_name: str) -> dict[str, Any]:
@@ -323,21 +323,16 @@ class VLAPolicy(Generic, EasyResource):
             return {"ok": True}
         if name == "infer":
             return await self._infer(command)
+        if name == "next_subtask":
+            return await self._next_subtask(command)
         raise ValueError(f"unknown command {name!r}")
 
     def _require_ready(self) -> None:
         if self._state != "ready":
             raise RuntimeError(f"policy not ready (state={self._state}, error={self._error})")
 
-    async def _infer(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
-        entered = time.perf_counter()
-        self._require_ready()
-        # Captured once so this request keeps using the backend that was
-        # ready when it started, even if a concurrent reconfigure() swaps
-        # self._backend out from under the executor call below.
-        backend = self._backend
-        specs = backend.specs
-
+    async def _decode_observation(self, command: Mapping[str, Any], specs: Any) -> tuple[Any, Any]:
+        """`images` and `state` of a command, decoded and checked against `specs`."""
         images_raw = command.get("images")
         if images_raw is None:
             images_raw = {}
@@ -398,7 +393,7 @@ class VLAPolicy(Generic, EasyResource):
                 )
 
         if "state" not in command:
-            raise WireError("infer requires a 'state' vector")
+            raise WireError(f"{command['command']} requires a 'state' vector")
         # decode_vector, not a bare asarray: `command.get("state") or []` would
         # silently yield an empty array for a missing or malformed state, and
         # the shape mismatch would surface deep inside the backend instead.
@@ -416,6 +411,30 @@ class VLAPolicy(Generic, EasyResource):
                     f"'state' vector has length {vec.shape[0]}, expected "
                     f"{specs.state_dim} (specs.state_dim)"
                 )
+        return images, state
+
+    async def _run_model(self, call: Callable[..., Any], *args: Any) -> tuple[Any, float]:
+        """Run a backend call on this policy's thread; return its result and compute_s."""
+        async with self._infer_lock:
+            # close() drops the executor; a call queued on the lock must not fall back to the default pool.
+            if self._executor is None:
+                raise RuntimeError("policy closed")
+            started = time.perf_counter()
+            result = await asyncio.get_running_loop().run_in_executor(
+                self._executor, _locked, call, *args
+            )
+            return result, time.perf_counter() - started
+
+    async def _infer(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+        entered = time.perf_counter()
+        self._require_ready()
+        # Captured once so this request keeps using the backend that was
+        # ready when it started, even if a concurrent reconfigure() swaps
+        # self._backend out from under the executor call below.
+        backend = self._backend
+        specs = backend.specs
+
+        images, state = await self._decode_observation(command, specs)
 
         task_raw = command.get("task")
         if task_raw is None:
@@ -448,15 +467,9 @@ class VLAPolicy(Generic, EasyResource):
             prefix = raw_rtc.get("prev_chunk_left_over")
             rtc_kwargs["prev_chunk_left_over"] = decode_matrix(prefix) if prefix else None
 
-        async with self._infer_lock:
-            # close() drops the executor; a call queued on the lock must not fall back to the default pool.
-            if self._executor is None:
-                raise RuntimeError("policy closed")
-            started = time.perf_counter()
-            actions, raw = await asyncio.get_running_loop().run_in_executor(
-                self._executor, _predict, backend, images, state, task, rtc_kwargs
-            )
-            compute = time.perf_counter() - started
+        (actions, raw), compute = await self._run_model(
+            backend.predict_chunk, images, state, task, rtc_kwargs
+        )
 
         out: dict[str, Any] = {
             "actions": encode_matrix(actions),
@@ -471,3 +484,21 @@ class VLAPolicy(Generic, EasyResource):
             out["seq"] = command["seq"]
         out["server_s"] = time.perf_counter() - entered
         return out
+
+    async def _next_subtask(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+        entered = time.perf_counter()
+        self._require_ready()
+        backend = self._backend  # captured once, as in _infer
+        specs = backend.specs
+        if not specs.supports_subtasks:
+            raise RuntimeError(f"policy type {specs.policy_type!r} cannot generate subtasks")
+        goal = command.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            raise WireError("'goal' must be a non-empty string")
+        images, state = await self._decode_observation(command, specs)
+        text, compute = await self._run_model(backend.generate_subtask, images, state, goal)
+        text = text.strip()
+        if not text:
+            # An empty instruction must not reach the arm as if it were one.
+            raise RuntimeError("the policy generated an empty subtask")
+        return {"text": text, "compute_s": compute, "server_s": time.perf_counter() - entered}

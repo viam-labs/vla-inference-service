@@ -71,8 +71,8 @@ The two settings most likely to bite you are `state_units`/`action_units` (see
 | `model_revision` | string | `"main"` | Hub revision/tag/commit SHA. Ignored for `model_path`. |
 | `hf_token_env` | string | — | The **name** of an environment variable holding a Hugging Face token — never the token itself. Machine configs are readable by anyone with fleet access. |
 | `device` | `auto` \| `cuda` \| `mps` \| `cpu` | `"auto"` | `auto` tries cuda → mps → cpu, first available. Covers all three deployment targets with no per-machine edits. |
-| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `cosmos3_edge`, `cosmos3_nano`, `groot`, `xvla` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
-| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05 and cosmos3_edge, or `num_inference_timesteps` for evo1 and groot (GR00T N1.7 ships `4`), or `num_denoising_steps` for xvla (ships `10`). For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
+| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `fineart_vla`, `cosmos3_edge`, `cosmos3_nano`, `groot`, `xvla` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
+| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05, fineart_vla and cosmos3_edge, or `num_inference_timesteps` for evo1 and groot (GR00T N1.7 ships `4`), or `num_denoising_steps` for xvla (ships `10`). For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
 | `warmup_inferences` | integer, 0–100 | `2` | Throwaway inferences run on synthetic input at load, before `status` reports `ready`. First-call latency on a cold GPU is often several times steady-state. |
 | `load_timeout_s` | number, 0.001–86400 | `1800` | Bounds checkpoint-resolve + install, and then load + warmup once no other policy in the module is loading (waiting for that turn is not counted). A hang (stuck download, wedged deserialize) becomes `state: failed` with a message instead of `loading` forever. |
 | `rtc.enabled` | boolean | `false` | Enables the RTC processor on the policy, if the checkpoint supports it (ignored with a logged warning otherwise). |
@@ -136,8 +136,8 @@ Two smaller notes:
 
 ### DoCommand
 
-Every request names its command in a `"command"` field. `infer`, `specs`, and `reset`
-return an error unless `status` reports `ready`.
+Every request names its command in a `"command"` field. `infer`, `next_subtask`, `specs`, and
+`reset` return an error unless `status` reports `ready`.
 
 #### `status`
 
@@ -192,7 +192,8 @@ controller's `cameras`, `state_joint_indices`, and `gripper` have to line up wit
   "rtc_enabled": false,
   "relative_actions": false,
   "device": "cuda",
-  "dtype": "bfloat16"
+  "dtype": "bfloat16",
+  "supports_subtasks": false
 }
 ```
 
@@ -211,6 +212,9 @@ When the checkpoint directory contains LeRobot's `meta/info.json` (the training 
 ships it), `specs` also reports `fps` and `state_names`. The controller uses
 them to infer `cameras` (given as a list of names) and `state_joint_indices` (omitted). It
 only warns when `fps` differs from its own, and never overrides it.
+
+`supports_subtasks` says whether [`next_subtask`](#next_subtask) works with this checkpoint:
+true for a `fineart_vla` checkpoint trained with a recipe.
 
 #### `infer`
 
@@ -289,6 +293,12 @@ the Hub.
 Diffusion (`policy_type: "diffusion"`) is supported; the module's `lerobot` extra installs
 `diffusers` for it.
 
+FineART-VLA (`fineart_vla`, from the `fineart_vla` extra) is π0.5 with a language head that writes
+subtasks (see [`next_subtask`](#next_subtask)). Its checkpoint names the gated
+`google/paligemma-3b-pt-224` tokenizer; a `tokenizer/` folder in the checkpoint directory is used
+instead, so the machine needs no Hugging Face token. Without that folder LeRobot downloads the
+named repo.
+
 RTC callers add an optional `rtc` object:
 
 ```json
@@ -303,6 +313,28 @@ RTC callers add an optional `rtc` object:
   }
 }
 ```
+
+#### `next_subtask`
+
+The next step towards a goal, as text, for a policy whose `specs.supports_subtasks` is true
+(others return an error). `images` and `state` are what [`infer`](#infer) takes; `goal` is the
+overall task. Send the returned `text` as `infer`'s `task`.
+
+```json
+{
+  "command": "next_subtask",
+  "images": { "...": {} },
+  "state": { "values": [] },
+  "goal": "tidy the table"
+}
+```
+
+```json
+{ "text": "pick up the cup", "compute_s": 0.8, "server_s": 0.81 }
+```
+
+It runs on the same model as `infer`, one call at a time, so an `infer` sent meanwhile waits.
+An empty reply from the model is an error.
 
 #### `reset`
 
@@ -319,7 +351,7 @@ Clears any cached backend state. Useful between episodes.
 ### Worked config examples
 
 Loading happens in a **background task** — `reconfigure()` validates and returns
-immediately, even for a multi-GB hub download. `infer`/`specs`/`reset` return an error
+immediately, even for a multi-GB hub download. `infer`/`next_subtask`/`specs`/`reset` return an error
 until `status` reports `ready`.
 
 **1. Local checkpoint directory:**
@@ -1262,10 +1294,10 @@ measure both: `avg_latency_s` and `regime` in the controller's `status` for the 
   (via each `TrajectoryPoint`'s `KinematicConstraints`) — are reachable on `viam-sdk`
   >= 0.82.0, but this module sets no constraint on them, so the velocity bound still
   lives entirely in the safety layer's per-tick clamp (see [Safety](#safety)).
-- **`dtype` only applies to pi05 and cosmos3.** Casting weights after load with
+- **`dtype` only applies to pi05, fineart_vla, cosmos3 and xvla.** Casting weights after load with
   `policy.to(dtype=...)` breaks inference (the deserialized `DeviceProcessorStep` has
   `float_dtype=None` and keeps emitting float32), so `dtype` is instead set on the config before
-  `from_pretrained`, which only pi05 and cosmos3 honor. Other policies log a warning and keep
+  `from_pretrained`, which only those policies honor. Other policies log a warning and keep
   the checkpoint's dtype. pi0 and evo1 also read `config.dtype` but are left out on purpose until
   they have been tested, so the module ignores `dtype` for them with a warning.
 

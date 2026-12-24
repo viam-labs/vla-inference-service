@@ -11,12 +11,15 @@ with no `@pytest.mark.integration` and no checkpoint download.
 
 from __future__ import annotations
 
+import contextlib
+import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from vla.config_util import ConfigError
-from vla.policy.lerobot_backend import LeRobotBackend
+from vla.policy.lerobot_backend import _DTYPE_POLICIES, LeRobotBackend
 
 
 class _FakeFeature:
@@ -383,3 +386,149 @@ def test_build_specs_carries_dataset_info():
 def test_build_specs_without_info_leaves_fields_none():
     specs = _specs(_fake_cfg(image_keys=["observation.images.top"]))
     assert specs.fps is None and specs.state_names is None
+
+
+# ---------------------------------------------------------------------------
+# FineART-VLA: the bundled tokenizer, and text generation. torch and lerobot are
+# stubbed, so these run in the fast suite.
+# ---------------------------------------------------------------------------
+
+
+def _stub_modules(monkeypatch, **modules):
+    for name, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, name.replace("__", "."), SimpleNamespace(**attrs))
+
+
+def _load(monkeypatch, checkpoint, policy_type, steps=(), **cfg_fields):
+    """Run `load` on a fake checkpoint; return what LeRobot was handed."""
+    cfg = _fake_cfg(image_keys=["observation.images.top"])
+    cfg.type = policy_type
+    cfg.text_tokenizer_name = "google/paligemma-3b-pt-224"
+    for key, value in cfg_fields.items():
+        setattr(cfg, key, value)
+    (checkpoint / "policy_preprocessor.json").write_text(
+        json.dumps({"steps": [{"registry_name": s} for s in steps]})
+    )
+    seen = {}
+
+    class Policy(_FakePolicy):
+        def to(self, device):
+            pass
+
+        def eval(self):
+            pass
+
+        def supports_rtc(self):
+            return False
+
+    class PolicyClass:
+        @staticmethod
+        def from_pretrained(path, config):
+            seen["tokenizer_name_at_build"] = config.text_tokenizer_name
+            return Policy()
+
+    def make_processors(config, **kwargs):
+        seen.update(kwargs)
+        return _fake_preprocessor(), _fake_preprocessor()
+
+    _stub_modules(
+        monkeypatch,
+        torch={},
+        lerobot__configs__policies={
+            "PreTrainedConfig": SimpleNamespace(from_pretrained=lambda path: cfg)
+        },
+        lerobot__policies__factory={
+            "get_policy_class": lambda kind: PolicyClass,
+            "make_pre_post_processors": make_processors,
+        },
+    )
+    backend = LeRobotBackend()
+    backend.load(str(checkpoint), device="cpu", dtype="auto", rtc=None)
+    seen["cfg"], seen["specs"] = cfg, backend.specs
+    return seen
+
+
+_RECIPE_STEPS = ("fineart_vla_text_tokenizer", "action_tokenizer_processor", "device_processor")
+
+
+def test_fineart_loads_its_bundled_tokenizer_everywhere(monkeypatch, tmp_path):
+    (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", _RECIPE_STEPS, recipe={"blend": {}})
+    bundled = str(tmp_path / "tokenizer")
+    assert seen["preprocessor_overrides"] == {
+        "device_processor": {"device": "cpu"},
+        "fineart_vla_text_tokenizer": {"tokenizer_name": bundled},
+        "action_tokenizer_processor": {"paligemma_tokenizer_name": bundled},
+    }
+    assert seen["postprocessor_overrides"] == {"device_processor": {"device": "cpu"}}
+    assert seen["tokenizer_name_at_build"] == bundled
+    assert seen["cfg"].text_tokenizer_name == bundled
+    assert seen["specs"].supports_subtasks is True
+
+
+@pytest.mark.parametrize(
+    "steps,overridden",
+    [
+        # FAST loss disabled at training: no FAST step to redirect.
+        (("fineart_vla_text_tokenizer",), {"fineart_vla_text_tokenizer"}),
+        # No recipe: LeRobot saves the pi0.5 pipeline, with its own text step.
+        (("tokenizer_processor",), {"tokenizer_processor"}),
+    ],
+)
+def test_fineart_only_overrides_steps_the_checkpoint_saved(monkeypatch, tmp_path, steps, overridden):
+    # LeRobot raises on an override for a step the pipeline does not have.
+    (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", steps, recipe=None)
+    assert set(seen["preprocessor_overrides"]) == {"device_processor", *overridden}
+    assert seen["specs"].supports_subtasks is False
+
+
+@pytest.mark.parametrize("policy_type,bundled", [("pi05", True), ("fineart_vla", False)])
+def test_no_tokenizer_overrides_otherwise(monkeypatch, tmp_path, policy_type, bundled):
+    if bundled:
+        (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, policy_type, _RECIPE_STEPS, recipe={"blend": {}})
+    assert seen["preprocessor_overrides"] == {"device_processor": {"device": "cpu"}}
+    assert seen["cfg"].text_tokenizer_name == "google/paligemma-3b-pt-224"
+    assert seen["specs"].supports_subtasks is (policy_type == "fineart_vla")
+
+
+def test_fineart_honors_dtype():
+    assert "fineart_vla" in _DTYPE_POLICIES
+
+
+def test_generate_subtask_asks_for_the_next_subtask_of_the_goal(monkeypatch):
+    _stub_modules(
+        monkeypatch,
+        torch={"no_grad": contextlib.nullcontext},
+        lerobot__utils__constants={"QUERY_KIND": "query_kind", "QUERY_TEXT": "query_text"},
+    )
+    backend = LeRobotBackend()
+    seen = {}
+
+    def observation_batch(images, state, task):
+        return {"images": images, "state": state, "task": task}
+
+    def preprocess(batch):
+        seen["batch"] = batch
+        return "preprocessed"
+
+    def generate_text(batch):
+        seen["generated_from"] = batch
+        return "pick up the cup"
+
+    monkeypatch.setattr(backend, "_observation_batch", observation_batch)
+    backend._preprocessor = preprocess
+    backend._policy = SimpleNamespace(generate_text=generate_text)
+
+    assert backend.generate_subtask("imgs", "state", "tidy up") == "pick up the cup"
+    assert seen["batch"] == {
+        "images": "imgs", "state": "state", "task": "tidy up",
+        "query_kind": "next_subtask", "query_text": "tidy up",
+    }
+    assert seen["generated_from"] == "preprocessed"
+
+
+def test_generate_subtask_before_load_errors():
+    with pytest.raises(RuntimeError, match="not loaded"):
+        LeRobotBackend().generate_subtask({}, None, "goal")

@@ -18,6 +18,9 @@ _DEFAULT_CAMERA_KEYS: tuple[str, ...] = ("observation.images.top",)
 class FakePolicyBackend:
     """Deterministic stand-in for a real LeRobot backend.
 
+    `subtasks` makes it a policy that generates text: each `generate_subtask` call
+    returns the next entry, repeating the last.
+
     `last_rtc` and `call_count` are test affordances for asserting what a
     caller passed in -- they are not part of the `PolicyBackend` contract
     and, like any plain instance attributes read from outside `_lock`, are
@@ -42,7 +45,10 @@ class FakePolicyBackend:
         camera_keys: tuple[str, ...] = _DEFAULT_CAMERA_KEYS,
         n_obs_steps: int = 1,
         info: dict | None = None,
+        subtasks: list[str] | None = None,
     ) -> None:
+        self._subtasks = None if subtasks is None else list(subtasks)
+        self.last_goal: str | None = None
         self._n_obs_steps = n_obs_steps
         self.last_obs: tuple[Any, Any] | None = None
         self._info = info
@@ -99,6 +105,7 @@ class FakePolicyBackend:
             ),
             num_steps=num_steps,
             supports_rtc=self._supports_rtc,
+            supports_subtasks=self._subtasks is not None,
             rtc_enabled=bool(rtc and getattr(rtc, "enabled", False)),
             relative_actions=self._relative_actions,
             device=device,
@@ -139,6 +146,14 @@ class FakePolicyBackend:
         raw = np.tile(base, (1, dim)) * 0.01
         processed = raw + 1.0
         return processed, raw
+
+    def generate_subtask(self, images, state, goal: str) -> str:
+        if self._specs is None:
+            raise RuntimeError("backend not loaded")
+        with self._lock:
+            self.last_obs = (images, state)
+            self.last_goal = goal
+            return self._subtasks.pop(0) if len(self._subtasks) > 1 else self._subtasks[0]
 
     def reset(self) -> None:
         pass
