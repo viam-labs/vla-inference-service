@@ -3936,3 +3936,253 @@ async def test_the_end_of_a_run_refuses_predictions_asked_during_it(way_out):
         arm.fail_next_move = True
         await _wait_for_state(svc, "error")
     assert not svc._instruction.accept("late", token)
+
+
+# ---------------------------------------------------------------------------
+# A dropped connection: viam-sdk's grpclib cancels the waiting task and raises
+# StreamTerminatedError instead, so a cancel() of ours landing at the same time
+# arrives as an ordinary exception.
+# ---------------------------------------------------------------------------
+
+
+async def _as_connection_lost(awaitable):
+    try:
+        return await awaitable
+    except asyncio.CancelledError:
+        raise RuntimeError("connection lost") from None
+
+
+class _DroppingPolicy(_SubtaskPolicy):
+    """Every cancelled `next_subtask` raises an ordinary exception."""
+
+    async def do_command(self, command, **kwargs):
+        if command.get("command") == "next_subtask":
+            return await _as_connection_lost(super().do_command(command, **kwargs))
+        return await super().do_command(command, **kwargs)
+
+
+@pytest.mark.parametrize("way_out", ["stop", "error", "set_instruction"])
+async def test_a_cancel_that_surfaces_as_an_error_still_ends_the_refresh(way_out):
+    policy = _DroppingPolicy("first", "stale", "overrode", hold={2})
+    svc, arm = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    if way_out == "stop":
+        await asyncio.wait_for(svc.do_command({"command": "stop"}), 2.0)
+    elif way_out == "error":
+        arm.fail_next_move = True
+        await _wait_for_state(svc, "error")
+        await _wait_until(lambda: arm.stopped, "the arm stop")
+    else:
+        await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    await asyncio.sleep(0.15)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert len(policy.asked) == 2
+    assert status["instruction"] == ("put it down" if way_out == "set_instruction" else "first")
+    assert status["subtask_failures"] == 0
+
+
+@pytest.mark.parametrize("way_out", ["stop", "error"])
+async def test_the_arm_is_stopped_even_if_the_refresh_never_finishes(way_out):
+    class Stuck(_SubtaskPolicy):
+        unstick = asyncio.Event()
+
+        async def do_command(self, command, **kwargs):
+            try:
+                return await super().do_command(command, **kwargs)
+            except asyncio.CancelledError:
+                while not self.unstick.is_set():  # ignores every further cancel too
+                    try:
+                        await self.unstick.wait()
+                    except asyncio.CancelledError:
+                        pass
+                raise
+
+    policy = Stuck("first", hold={2})
+    svc, arm = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    try:
+        if way_out == "stop":
+            done, _ = await asyncio.wait({asyncio.create_task(svc.do_command({"command": "stop"}))}, timeout=2.0)
+            assert done, "stop never returned"
+        else:
+            arm.fail_next_move = True
+            await _wait_for_state(svc, "error")
+        await _wait_until(lambda: arm.stopped, "the arm stop")
+    finally:
+        policy.unstick.set()
+
+
+async def test_stop_during_a_first_prediction_that_surfaces_as_an_error_moves_nothing():
+    policy = _DroppingPolicy("first", "second", hold={1})
+    svc, arm = await _self_driven(policy)
+    await _wait_until(lambda: policy.asked, "the first next_subtask")
+    await asyncio.wait_for(svc.do_command({"command": "stop"}), 2.0)
+    await asyncio.sleep(0.1)
+    status = await _status(svc)
+    assert arm.moves == [] and policy.infer_calls == 0 and len(policy.asked) == 1
+    assert (status["state"], status["self_driven"]) == ("stopped", False)
+
+
+async def test_stop_during_a_warm_up_that_surfaces_as_an_error_moves_nothing():
+    class DroppingInfer(FakePolicyClient):
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == "infer" and self.infer_calls == 0:
+                self.infer_calls += 1
+                await _as_connection_lost(asyncio.Event().wait())
+            return await super().do_command(command, **kwargs)
+
+    policy = DroppingInfer()
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=policy, arm=arm))
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: policy.infer_calls, "the warm-up")
+    await asyncio.wait_for(svc.do_command({"command": "stop"}), 2.0)
+    assert arm.moves == []
+    assert (await _status(svc))["state"] == "stopped"
+
+
+async def test_stop_during_a_pose_move_that_surfaces_as_a_refusal_ends_the_loop():
+    class DroppingPoseArm(FakeArm):
+        calls = 0
+
+        async def move_to_position(self, pose, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                await _as_connection_lost(asyncio.Event().wait())
+            return await super().move_to_position(pose, **kwargs)
+
+    arm = DroppingPoseArm(positions=[0.0] * 6)
+    svc = _svc(config=_delta_ee_config(), deps=_deps(policy=_delta_ee_policy(), arm=arm))
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: arm.calls == 2, "a move in flight")
+    await asyncio.wait_for(svc.do_command({"command": "stop"}), 2.0)
+    assert arm.calls == 2
+    assert (await _status(svc))["state"] == "stopped"
+
+
+async def test_a_dropped_call_the_run_survives_does_not_refuse_commands():
+    class DropsWarmUp(FakePolicyClient):
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == "infer" and self.infer_calls == 0:
+                self.infer_calls += 1
+                asyncio.current_task().cancel()  # as grpclib does; it never uncancels
+                await _as_connection_lost(asyncio.sleep(1))
+            return await super().do_command(command, **kwargs)
+
+    arm = FakeArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=DropsWarmUp(), arm=arm))
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_for_first_move(arm)
+    assert svc._task.cancelling() == 1
+    assert await svc.do_command({"command": "set_instruction", "text": "other"}) == {"ok": True}
+    await svc.do_command({"command": "stop"})
+
+
+async def test_commands_are_refused_while_a_failed_run_is_tearing_down():
+    class SlowToCancel(_SubtaskPolicy):
+        cancelling_infer = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == "infer" and len(self.tasks) == 2:
+                self.tasks.append(command["task"])
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.cancelling_infer.set()
+                    await self.finish.wait()
+                    raise
+            return await super().do_command(command, **kwargs)
+
+    policy = SlowToCancel("first", n=100)
+    arm = FakeArm(positions=[0.0] * 6)
+    svc, _ = await _self_driven(policy, arm=arm, config=_config(fps=100.0), margin_s=0.5)
+    await _wait_until(lambda: len(policy.tasks) == 3, "an infer in the background")
+    arm.fail_next_move = True
+    try:
+        await asyncio.wait_for(policy.cancelling_infer.wait(), 2.0)
+        status = await _status(svc)
+        for command in ({"command": "set_instruction", "text": "x"}, {"command": "resume_self_driven"}):
+            with pytest.raises(RuntimeError, match="nothing is running"):
+                await svc.do_command(command)
+        assert status["self_driven"] is False
+    finally:
+        policy.finish.set()
+    await _wait_for_state(svc, "error")
+
+
+@pytest.mark.parametrize("replies", [("first",), (RuntimeError("no"),)], ids=["running", "first fails"])
+async def test_self_driven_is_false_once_the_run_has_ended(replies):
+    policy = _SubtaskPolicy(*replies)
+    svc, _ = await _self_driven(policy)
+    if isinstance(replies[0], str):
+        await _wait_for_state(svc, "running")
+        await svc.do_command({"command": "stop"})
+    else:
+        await _wait_for_state(svc, "error")
+    assert (await _status(svc))["self_driven"] is False
+
+
+async def test_the_first_refresh_is_an_interval_after_the_first_prediction_not_the_warm_up():
+    class SlowWarmUp(_SubtaskPolicy):
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == "infer" and not self.tasks:
+                await asyncio.sleep(2.0)
+            return await super().do_command(command, **kwargs)
+
+    policy = SlowWarmUp("a", "b", "c")
+
+    async def session():
+        svc = _svc(deps=_deps(policy=policy), subtask_interval_s=5.0)
+        svc._clock = asyncio.get_running_loop().time
+        await svc.do_command({"command": "start", "task": "tidy up", "self_driven": True})
+        await asyncio.sleep(12.0)
+        await svc.do_command({"command": "stop"})
+
+    async def inline(fn, /, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    def run():
+        with patch("vla.controller.observation.to_thread", inline):
+            run_virtual(session())
+
+    await asyncio.to_thread(run)
+    assert np.diff(policy.asked_at) == pytest.approx([5.0, 5.0], abs=0.01)
+
+
+async def test_a_refresh_ends_even_if_its_cancelled_call_returns_normally():
+    class Swallows(_SubtaskPolicy):
+        async def do_command(self, command, **kwargs):
+            try:
+                return await super().do_command(command, **kwargs)
+            except asyncio.CancelledError:
+                return {"text": "stale"}
+
+    policy = Swallows("first", "second", hold={2})
+    svc, _ = await _self_driven(policy, interval=0.02)
+    await _wait_until(lambda: len(policy.asked) == 2, "a refresh in flight")
+    await svc.do_command({"command": "set_instruction", "text": "put it down"})
+    await asyncio.sleep(0.15)
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert len(policy.asked) == 2 and status["instruction"] == "put it down"
+
+
+async def test_reconfigure_during_a_warm_up_that_surfaces_as_an_error_stays_idle():
+    class DroppingInfer(FakePolicyClient):
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == "infer":
+                self.infer_calls += 1
+                await _as_connection_lost(asyncio.Event().wait())
+            return await super().do_command(command, **kwargs)
+
+    policy = DroppingInfer()
+    deps = _deps(policy=policy)
+    svc = _svc(deps=deps)
+    await svc.do_command({"command": "start", "task": "t"})
+    await _wait_until(lambda: policy.infer_calls, "the warm-up")
+    svc.reconfigure(_config(), deps)
+    await asyncio.sleep(0.1)
+    assert svc._task.done()
+    assert (await _status(svc))["state"] == "idle"

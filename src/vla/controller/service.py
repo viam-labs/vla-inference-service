@@ -529,11 +529,10 @@ class VLAController(Generic, EasyResource):
 
     def _require_run(self, name: str) -> None:
         # A run being stopped or halted by an error still has a task for a moment.
-        task = self._task
         if (
-            task is None
-            or task.done()
-            or task.cancelling()
+            self._task is None
+            or self._task.done()
+            or self._instruction.ended
             or self._state not in ("waiting_for_policy", "running")
         ):
             raise RuntimeError(f"{name}: nothing is running")
@@ -915,6 +914,7 @@ class VLAController(Generic, EasyResource):
     async def _run(self) -> None:
         # Drop the last run's resolved wiring: a start that fails to resolve must not show it.
         cfg = self._cfg = self._parsed_cfg
+        instruction = self._instruction  # reconfigure replaces it
         try:
             specs = await self._await_policy()
             self._specs = dict(specs)
@@ -1078,6 +1078,8 @@ class VLAController(Generic, EasyResource):
                 )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("warm-up inference failed: %s; starting anyway", exc)
+            if instruction.ended:  # stopped, but the cancel surfaced as that failure
+                raise asyncio.CancelledError
             self._timings.clear()
 
             try:
@@ -1085,9 +1087,12 @@ class VLAController(Generic, EasyResource):
                     await limbs.start()
                 self._state = "running"
                 self._builder = builder
-                # A resume during the warm-up is still owed its prediction.
+                # The interval runs from the first prediction, so the warm-up counts
+                # against it. A resume during the warm-up is owed one at once.
                 self._restart_refresh(
-                    0.0 if self._instruction.awaiting_prediction else cfg.subtask_interval_s
+                    0.0
+                    if instruction.awaiting_prediction
+                    else max(0.0, cfg.subtask_interval_s - instruction.age_s())
                 )
                 await self._loop(inference, self._buffer, gripper)
             finally:
@@ -1095,13 +1100,16 @@ class VLAController(Generic, EasyResource):
                 # cancels a request poll() fired, which is not on this task's call
                 # stack. The local reference matters: reconfigure clears
                 # self._inference before this cancelled task gets to run.
-                try:
-                    await self._close_refresh()
-                finally:
-                    await inference.close()
+                # The refresh is not waited for: a call that sits on its cancel
+                # must not hold up the arm stop.
+                instruction.end()
+                self._builder = None
+                self._cancel_refresh()
+                await inference.close()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
+            instruction.end()
             self._state = "error"
             self._last_error = str(exc)
             LOGGER.error("controller stopped: %s", exc)
@@ -1151,9 +1159,15 @@ class VLAController(Generic, EasyResource):
                     raise RuntimeError(f"first subtask prediction failed: {exc}") from exc
             else:
                 instruction.accept(text, token)
+        if instruction.ended:  # stopped, whatever the cancelled call raised
+            raise asyncio.CancelledError
 
     async def _refresh_subtasks(self, builder: ObservationBuilder, delay_s: float) -> None:
-        """Replace the instruction every subtask_interval_s, beside the control loop."""
+        """Replace the instruction every subtask_interval_s, beside the control loop.
+
+        Returns once a prediction is overtaken: whoever overtook it cancelled
+        this task too, but that can surface as an ordinary exception.
+        """
         instruction = self._instruction
         while True:
             await asyncio.sleep(delay_s)
@@ -1163,11 +1177,13 @@ class VLAController(Generic, EasyResource):
                 text = await self._next_subtask(builder)
             except Exception as exc:  # noqa: BLE001
                 # The arm is mid-task: keep the instruction it has rather than stop.
-                if instruction.fail(token):
-                    self._last_error = f"next_subtask failed: {exc}"
-                    LOGGER.warning("%s; keeping the instruction %r", self._last_error, instruction.text)
+                if not instruction.fail(token):
+                    return
+                self._last_error = f"next_subtask failed: {exc}"
+                LOGGER.warning("%s; keeping the instruction %r", self._last_error, instruction.text)
             else:
-                instruction.accept(text, token)
+                if not instruction.accept(text, token):
+                    return
 
     def _restart_refresh(self, delay_s: float) -> None:
         """Drop any refresh under way; start over if the loop is running and self-driven."""
@@ -1178,15 +1194,6 @@ class VLAController(Generic, EasyResource):
     def _cancel_refresh(self) -> None:
         if self._refresh is not None:
             self._refresh.cancel()
-
-    async def _close_refresh(self) -> None:
-        self._builder = None
-        self._instruction.end()
-        self._cancel_refresh()
-        task, self._refresh = self._refresh, None
-        if task is not None:
-            # wait(), not await: it never swallows a cancellation of the caller.
-            await asyncio.wait({task})
 
     async def _infer(self, builder: ObservationBuilder) -> tuple[np.ndarray, float]:
         """One observation in, one postprocessed chunk and its t_obs out.
@@ -1245,7 +1252,13 @@ class VLAController(Generic, EasyResource):
         consecutive_rejected_moves = 0
         consecutive_read_timeouts = 0
 
+        instruction = self._instruction
         while True:
+            # viam-sdk's grpclib turns a cancel that coincides with a dropped
+            # connection into an ordinary error, which a tolerated failure would
+            # swallow and keep driving the arm after a stop.
+            if instruction.ended:
+                raise asyncio.CancelledError
             # The sample time is fixed at the top of the tick. The stream stamp
             # asks schedule.nominal() again right before the send (see
             # _command_joints): same value unless reads made the tick re-anchor.

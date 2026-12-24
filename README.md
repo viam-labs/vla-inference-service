@@ -784,8 +784,8 @@ What to read it for:
   `command` (`set_instruction`). Empty, like `goal` and `instruction`, before the first run.
 - `instruction_age_s` — seconds since it was last set. A prediction that repeats the current
   text resets it.
-- `self_driven` — whether the policy is choosing the instruction: `false` on a plain run, and
-  from `set_instruction` until `resume_self_driven`.
+- `self_driven` — whether the policy is choosing the instruction: `false` on a plain run,
+  from `set_instruction` until `resume_self_driven`, and once the run has ended.
 - `subtask_failures` — failed subtask predictions after the first, this run.
 - `arm_write` — `"setpoint"` or `"stream"`, echoing the configured value.
 - `stream_interp` — `"linear"` or `"cubic"`, echoing the configured value (labels A/B runs).

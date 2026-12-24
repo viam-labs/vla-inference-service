@@ -24,6 +24,9 @@ class Instruction:
         # Whether the policy is choosing now: a command suspends it until resume().
         self.self_driven = False
         self.failures = 0
+        # The run is over or being stopped. What the run's code and the commands
+        # go by: a task's cancellation can be lost (see VLAController._loop).
+        self.ended = False
 
     @property
     def awaiting_prediction(self) -> bool:
@@ -37,6 +40,7 @@ class Instruction:
         self.goal = goal
         self.started_self_driven = self.self_driven = self_driven
         self.failures = 0
+        self.ended = False
         self._set(goal, "task")
         self._token += 1
 
@@ -51,6 +55,8 @@ class Instruction:
         self._token += 1
 
     def end(self) -> None:
+        self.ended = True
+        self.self_driven = False
         self._token += 1
 
     def token(self) -> int:

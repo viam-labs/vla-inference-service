@@ -83,3 +83,13 @@ def test_end_refuses_predictions_and_failures_but_keeps_the_record():
     assert not ins.accept("late", token)
     assert not ins.fail(token)
     assert (ins.text, ins.failures) == ("tidy up", 0)
+
+
+def test_an_ended_run_is_not_self_driven_until_the_next_begins():
+    ins, _ = _clocked()
+    ins.begin("tidy up", True)
+    assert not ins.ended
+    ins.end()
+    assert ins.ended and not ins.self_driven and not ins.awaiting_prediction
+    ins.begin("again", True)
+    assert not ins.ended and ins.self_driven
