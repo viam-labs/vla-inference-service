@@ -3680,6 +3680,20 @@ async def test_set_instruction_takes_over_until_resumed():
     await svc.do_command({"command": "stop"})
 
 
+async def test_set_instruction_strips_surrounding_whitespace():
+    policy = _SubtaskPolicy("first")
+    svc, _ = await _self_driven(policy, interval=60.0)
+    await _wait_for_state(svc, "running")
+    await svc.do_command({"command": "set_instruction", "text": "  put it down \n"})
+    with pytest.raises(ValueError, match="non-blank"):
+        await svc.do_command({"command": "set_instruction", "text": " \t\n"})
+    await _wait_until(lambda: policy.tasks and policy.tasks[-1] != "first", "an infer with the command")
+    status = await _status(svc)
+    await svc.do_command({"command": "stop"})
+    assert policy.tasks[-1] == "put it down"
+    assert status["instruction"] == "put it down"
+
+
 async def test_resume_self_driven_predicts_at_once_from_the_original_goal():
     policy = _SubtaskPolicy("first", "second")
     svc, _ = await _self_driven(policy, interval=60.0)

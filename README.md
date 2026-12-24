@@ -300,6 +300,10 @@ subtasks (see [`next_subtask`](#next_subtask)). Its checkpoint names the gated
 instead, so the machine needs no Hugging Face token. Without that folder LeRobot downloads the
 named repo.
 
+The default training recipe conditions FineART-VLA's actions on subtasks only, so a plain
+[`start`](#start) sends the full task as an action prompt the model never saw: use
+[`self_driven`](#self-driven-runs), or give a trained subtask as `task`.
+
 RTC callers add an optional `rtc` object:
 
 ```json
@@ -415,7 +419,7 @@ backoff for up to `policy_ready_timeout_s`.
 | `starvation_grace_ticks` | integer | `3` | How many consecutive bad ticks the loop tolerates before halting. Counts consecutive tick *failures* (when `stop_on_error` is `false`) and, under `delta-ee`, consecutive `move_to_position` refusals. Waiting for a chunk is never fatal and never counted here; see `starved_ticks`. |
 | `policy_ready_timeout_s` | integer | `600` | How long, in the background, `start` waits for a cold policy before giving up. |
 | `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Also bounds each subtask prediction of a [self-driven](#self-driven-runs) run. Raise it for a slow policy. |
-| `subtask_interval_s` | number, > 0 | `3` | [Self-driven](#self-driven-runs) runs only: seconds from one subtask prediction finishing to the next starting. |
+| `subtask_interval_s` | number, > 0 | `3` | [Self-driven](#self-driven-runs) runs only: seconds from one subtask prediction finishing to the next starting. A longer interval does not make a slow prediction fit: see [Self-driven runs](#self-driven-runs). |
 | `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
 | `state_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit of the state vector sent to the policy. `"normalized"` is not yet supported — see [Limitations](#limitations). Under `delta-ee` this is per-segment; see [Units](#units). |
 | `action_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit the policy's action is expressed in. Per-segment under `delta-ee`. |
@@ -694,8 +698,14 @@ tick.
 - A later failure (an error, an empty reply, or no answer within `inference_timeout_s`) keeps the
   current instruction, counts in `subtask_failures`, sets `last_error`, and the run goes on. It
   does so however many fail in a row, so watch `instruction_age_s`.
-- The policy runs one model call at a time, so an `infer` sent during a prediction waits for it.
-  If that shows up as `starved_ticks` or a `sequential` `regime`, raise `subtask_interval_s`.
+- The policy runs one model call at a time, so an `infer` sent during a prediction waits for it,
+  and that wait is part of its latency. What matters is the `infer` and `next_subtask` round trips
+  *together* against the chunk's playing time (`n_action_steps / fps`): with 20 actions at 10 Hz,
+  the [switch to `sequential`](#execution-timing) comes at about 0.8 s combined. The regime uses
+  the worst of the last five latencies, so one collision counts for five inferences. If it shows up
+  as `starved_ticks` or a `sequential` `regime`, first make `infer` faster (fewer
+  [`num_steps`](#cutting-inference-latency-num_steps)). A longer `subtask_interval_s` makes
+  collisions rarer but may not prevent the switch.
 
 #### `stop`
 

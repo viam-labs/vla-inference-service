@@ -12,10 +12,12 @@ with no `@pytest.mark.integration` and no checkpoint download.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vla.config_util import ConfigError
@@ -576,13 +578,13 @@ def test_generate_subtask_asks_for_the_next_subtask_of_the_goal(monkeypatch):
         seen["batch"] = batch
         return "preprocessed"
 
-    def generate_text(batch):
-        seen["generated_from"] = batch
+    def select_message(batch, **limits):
+        seen["generated_from"], seen["limits"] = batch, limits
         return "pick up the cup"
 
     monkeypatch.setattr(backend, "_observation_batch", observation_batch)
     backend._preprocessor = preprocess
-    backend._policy = SimpleNamespace(generate_text=generate_text)
+    backend._policy = SimpleNamespace(select_message=select_message)
 
     assert backend.generate_subtask("imgs", "state", "tidy up") == "pick up the cup"
     assert seen["batch"] == {
@@ -590,8 +592,120 @@ def test_generate_subtask_asks_for_the_next_subtask_of_the_goal(monkeypatch):
         "query_kind": "next_subtask", "query_text": "tidy up",
     }
     assert seen["generated_from"] == "preprocessed"
+    # A subtask is a short phrase: no runaway reply, no PaliGemma <locNNNN> drift.
+    assert seen["limits"] == {"max_new_tokens": 32, "suppress_loc_tokens": True}
 
 
 def test_generate_subtask_before_load_errors():
     with pytest.raises(RuntimeError, match="not loaded"):
         LeRobotBackend().generate_subtask({}, None, "goal")
+
+
+def _byte_tokenizer(path) -> str:
+    """A local stand-in for the gated PaliGemma tokenizer; decodes back to the exact text."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from transformers import PreTrainedTokenizerFast
+
+    special = {"pad_token": "<pad>", "eos_token": "<eos>", "bos_token": "<bos>"}
+    tokenizer = Tokenizer(models.BPE())
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    tokenizer.train_from_iterator(
+        [""],
+        trainers.BpeTrainer(
+            special_tokens=list(special.values()),
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        ),
+    )
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, **special).save_pretrained(path)
+    return str(path)
+
+
+@pytest.mark.differential
+def test_fineart_text_matches_what_the_default_recipe_trains_on(tmp_path):
+    """Our `infer` and `next_subtask` batches through LeRobot's real preprocessor, against its own
+    training render."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("lerobot")
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
+    from lerobot.policies.fineart_vla.modeling_fineart_vla import FineARTVLAPolicy
+    from lerobot.policies.fineart_vla.processor_fineart_vla import (
+        make_fineart_vla_pre_post_processors,
+    )
+    from transformers import AutoTokenizer
+
+    tokenizer_dir = _byte_tokenizer(tmp_path)
+    cfg = FineARTVLAConfig(
+        text_tokenizer_name=tokenizer_dir,
+        device="cpu",
+        tokenizer_max_length=256,
+        enable_fast_action_loss=False,  # its tokenizer is fitted from a dataset
+    )
+    cfg.input_features = {
+        "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(3,)),
+        "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 8, 8)),
+    }
+    cfg.output_features = {"action": PolicyFeature(type=FeatureType.ACTION, shape=(3,))}
+    unit = {k: -torch.ones(3) for k in ("min", "q01")}
+    unit |= {k: torch.ones(3) for k in ("max", "q99", "std")}
+    unit["mean"] = torch.zeros(3)
+    preprocessor, _ = make_fineart_vla_pre_post_processors(
+        cfg, dataset_stats={"observation.state": unit, "action": unit}
+    )
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
+    rendered = []
+
+    def capture(batch):
+        ids = batch["observation.language.tokens"][0]
+        rendered.append(tokenizer.decode(ids[batch["observation.language.attention_mask"][0]]))
+
+    def predict_action_chunk(batch):
+        capture(batch)
+        return torch.zeros(1, 4, 3)
+
+    def select_message(batch, **limits):
+        # Binds against LeRobot's signature, so a renamed limit fails here.
+        inspect.signature(FineARTVLAPolicy.select_message).bind(None, batch, **limits)
+        capture(batch)
+        return "x"
+
+    backend = LeRobotBackend()
+    backend._device = "cpu"
+    backend._specs = SimpleNamespace(n_obs_steps=1, n_action_steps=4)
+    backend._preprocessor = preprocessor
+    backend._postprocessor = lambda actions: actions
+    backend._policy = SimpleNamespace(
+        predict_action_chunk=predict_action_chunk, select_message=select_message
+    )
+
+    goal, subtask = "put the red block in the bin", "pick up the red block"
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    state = np.array([-0.5, 0.0, 0.5], dtype=np.float32)
+    backend.predict_chunk({"observation.images.top": image}, state, subtask, None)
+    backend.generate_subtask({"observation.images.top": image}, state, goal)
+    infer_text, query_text = rendered
+    assert infer_text == f"User: {subtask}, State: 64 128 192;\n"
+    assert query_text == f"User: {goal}\nAssistant:"
+
+    row = {"camera": None, "tool_calls": None, "timestamp": 0.0}
+    language = [
+        {"role": "assistant", "content": subtask, "style": "subtask", **row},
+        {"role": "user", "content": goal, "style": "task_aug", **row},
+    ]
+    # The recipe blends action and text samples by index; a few indices cover both.
+    for index in range(12):
+        sample = {
+            "observation.images.top": torch.zeros(1, 3, 8, 8),
+            "observation.state": torch.from_numpy(state).unsqueeze(0),
+            "action": torch.zeros(1, 4, 3),
+            "task": [goal],
+            "language_persistent": [language],
+            "language_events": [[]],
+            "timestamp": torch.tensor([0.5]),
+            "index": torch.tensor([index]),
+        }
+        capture(preprocessor(sample))
+
+    trained = set(rendered[2:])
+    assert trained == {infer_text, f"{query_text} {subtask}<eos>\n"}

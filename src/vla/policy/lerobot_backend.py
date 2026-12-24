@@ -425,7 +425,11 @@ class LeRobotBackend:
         batch[QUERY_KIND] = "next_subtask"
         batch[QUERY_TEXT] = goal
         with torch.no_grad():
-            return self._policy.generate_text(self._preprocessor(batch))
+            # Not generate_text, which takes no limits: a subtask is a short phrase, and
+            # the PaliGemma prior drifts to <locNNNN> tokens.
+            return self._policy.select_message(
+                self._preprocessor(batch), max_new_tokens=32, suppress_loc_tokens=True
+            )
 
     def _observation_batch(self, images, state, task: str) -> dict[str, Any]:
         """One observation as the preprocessor takes it."""

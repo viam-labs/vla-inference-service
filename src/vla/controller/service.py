@@ -542,7 +542,7 @@ class VLAController(Generic, EasyResource):
         text = command.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("set_instruction needs 'text', a non-blank string")
-        self._instruction.command(text)
+        self._instruction.command(text.strip())
         self._cancel_refresh()
         return {"ok": True}
 
