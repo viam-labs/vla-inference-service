@@ -295,6 +295,27 @@ class LeRobotBackend:
             return None
         return [height, width]
 
+    @staticmethod
+    def _supports_subtasks(cfg, policy) -> bool:
+        """Whether this checkpoint can write a subtask that is fit to send to a robot."""
+        # Without a recipe LeRobot builds the pi0.5 pipeline, which ignores the query.
+        if cfg.type != "fineart_vla" or cfg.recipe is None:
+            return False
+        # An unsupervised text head (text_loss_weight=0) still generates, just not instructions;
+        # a memory checkpoint's replies need a controller this module does not have.
+        if not policy.supports_text_generation() or cfg.memory_scratchpad:
+            return False
+        try:
+            from lerobot.datasets.recipe import TrainingRecipe
+
+            TrainingRecipe.from_dict(cfg.recipe).prompt_turns("subtask")
+        except Exception as exc:  # noqa: BLE001 -- a bad recipe must not stop `infer` loading
+            LOGGER.warning(
+                "subtask generation is off: no subtask prompt in the checkpoint's recipe (%s)", exc
+            )
+            return False
+        return True
+
     def _build_specs(
         self, cfg, policy, supports_rtc, preprocessor, device, unused_image_features,
         *, info: dict | None = None,
@@ -338,8 +359,7 @@ class LeRobotBackend:
             supports_rtc=supports_rtc,
             rtc_enabled=self._rtc_enabled,
             relative_actions=self._detect_relative_actions(preprocessor),
-            # Without a recipe LeRobot builds the pi0.5 pipeline, which ignores the query.
-            supports_subtasks=cfg.type == "fineart_vla" and cfg.recipe is not None,
+            supports_subtasks=self._supports_subtasks(cfg, policy),
             device=device,
             dtype=dtype,
             **(info or {}),

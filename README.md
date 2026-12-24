@@ -214,7 +214,8 @@ them to infer `cameras` (given as a list of names) and `state_joint_indices` (om
 only warns when `fps` differs from its own, and never overrides it.
 
 `supports_subtasks` says whether [`next_subtask`](#next_subtask) works with this checkpoint:
-true for a `fineart_vla` checkpoint trained with a recipe.
+true for a `fineart_vla` checkpoint whose recipe has a subtask prompt, trained with the text
+loss on (`text_loss_weight > 0`) and without `memory_scratchpad`.
 
 #### `infer`
 
@@ -334,7 +335,8 @@ overall task. Send the returned `text` as `infer`'s `task`.
 ```
 
 It runs on the same model as `infer`, one call at a time, so an `infer` sent meanwhile waits.
-An empty reply from the model is an error.
+An empty reply from the model is an error. The first `next_subtask` after loading is slower,
+because warm-up only covers `infer`.
 
 #### `reset`
 

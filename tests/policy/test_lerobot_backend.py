@@ -399,11 +399,30 @@ def _stub_modules(monkeypatch, **modules):
         monkeypatch.setitem(sys.modules, name.replace("__", "."), SimpleNamespace(**attrs))
 
 
-def _load(monkeypatch, checkpoint, policy_type, steps=(), **cfg_fields):
+class _StubRecipe:
+    """TrainingRecipe as `load` uses it; `supervises` names the bindings with a target."""
+
+    def __init__(self, supervises):
+        self._supervises = supervises
+
+    @classmethod
+    def from_dict(cls, data):
+        if "malformed" in data:
+            raise TypeError("unexpected keyword argument 'malformed'")
+        return cls(data.get("supervises", ["subtask"]))
+
+    def prompt_turns(self, binding):
+        if binding not in self._supervises:
+            raise ValueError(f"Recipe has no assistant target turn supervising ${{{binding}}}.")
+        return []
+
+
+def _load(monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True, **cfg_fields):
     """Run `load` on a fake checkpoint; return what LeRobot was handed."""
     cfg = _fake_cfg(image_keys=["observation.images.top"])
     cfg.type = policy_type
     cfg.text_tokenizer_name = "google/paligemma-3b-pt-224"
+    cfg.memory_scratchpad = False
     for key, value in cfg_fields.items():
         setattr(cfg, key, value)
     (checkpoint / "policy_preprocessor.json").write_text(
@@ -421,6 +440,9 @@ def _load(monkeypatch, checkpoint, policy_type, steps=(), **cfg_fields):
         def supports_rtc(self):
             return False
 
+        def supports_text_generation(self):
+            return text_head
+
     class PolicyClass:
         @staticmethod
         def from_pretrained(path, config):
@@ -434,6 +456,7 @@ def _load(monkeypatch, checkpoint, policy_type, steps=(), **cfg_fields):
     _stub_modules(
         monkeypatch,
         torch={},
+        lerobot__datasets__recipe={"TrainingRecipe": _StubRecipe},
         lerobot__configs__policies={
             "PreTrainedConfig": SimpleNamespace(from_pretrained=lambda path: cfg)
         },
@@ -491,6 +514,46 @@ def test_no_tokenizer_overrides_otherwise(monkeypatch, tmp_path, policy_type, bu
     assert seen["preprocessor_overrides"] == {"device_processor": {"device": "cpu"}}
     assert seen["cfg"].text_tokenizer_name == "google/paligemma-3b-pt-224"
     assert seen["specs"].supports_subtasks is (policy_type == "fineart_vla")
+
+
+@pytest.mark.parametrize(
+    "unsuitable",
+    [
+        # text_loss_weight=0: the head was never supervised, yet the default recipe is there.
+        {"text_head": False},
+        # LeRobot refuses to generate from these on every call.
+        {"memory_scratchpad": True},
+        {"recipe": {"supervises": ["memory"]}},
+        # A recipe this LeRobot cannot parse must not cost the model its `infer`.
+        {"recipe": {"malformed": True}},
+    ],
+    ids=["no-text-head", "memory-scratchpad", "no-subtask-prompt", "unreadable-recipe"],
+)
+def test_fineart_that_cannot_write_subtasks_loads_without_advertising_them(
+    monkeypatch, tmp_path, unsuitable
+):
+    fields = {"recipe": {"blend": {}}, **unsuitable}
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", _RECIPE_STEPS, **fields)
+    assert seen["specs"].policy_type == "fineart_vla"
+    assert seen["specs"].supports_subtasks is False
+
+
+@pytest.mark.differential
+def test_real_recipes_decide_subtask_support():
+    """The stub above stands in for this: LeRobot's own recipe class and default recipe."""
+    pytest.importorskip("lerobot")
+    from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
+
+    policy = SimpleNamespace(supports_text_generation=lambda: True)
+    cfg = FineARTVLAConfig()
+    assert LeRobotBackend._supports_subtasks(cfg, policy) is True
+    cfg.recipe = {
+        "messages": [
+            {"role": "user", "content": "${task}", "stream": "high_level"},
+            {"role": "assistant", "content": "${memory}", "stream": "high_level", "target": True},
+        ]
+    }
+    assert LeRobotBackend._supports_subtasks(cfg, policy) is False
 
 
 def test_fineart_honors_dtype():
