@@ -465,6 +465,13 @@ class VLAPolicy(Generic, EasyResource):
                 )
             }
             prefix = raw_rtc.get("prev_chunk_left_over")
+            # Refused even with rtc.enabled off: the checkpoint's saved config can have RTC on.
+            if prefix and specs.relative_actions:
+                raise WireError(
+                    "rtc.prev_chunk_left_over cannot be used with a relative-action checkpoint: "
+                    "it holds offsets from an old arm pose and this module does not re-anchor "
+                    "them. Send the request without it."
+                )
             rtc_kwargs["prev_chunk_left_over"] = decode_matrix(prefix) if prefix else None
 
         (actions, raw), compute = await self._run_model(

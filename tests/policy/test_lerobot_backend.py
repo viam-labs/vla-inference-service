@@ -419,7 +419,10 @@ class _StubRecipe:
         return []
 
 
-def _load(monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True, **cfg_fields):
+def _load(
+    monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True,
+    backend=None, rtc=None, supports_rtc=False, processor_steps=(), **cfg_fields,
+):
     """Run `load` on a fake checkpoint; return what LeRobot was handed."""
     cfg = _fake_cfg(image_keys=["observation.images.top"])
     cfg.type = policy_type
@@ -440,7 +443,7 @@ def _load(monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True, **c
             pass
 
         def supports_rtc(self):
-            return False
+            return supports_rtc
 
         def supports_text_generation(self):
             return text_head
@@ -453,11 +456,12 @@ def _load(monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True, **c
 
     def make_processors(config, **kwargs):
         seen.update(kwargs)
-        return _fake_preprocessor(), _fake_preprocessor()
+        return _fake_preprocessor(processor_steps), _fake_preprocessor()
 
     _stub_modules(
         monkeypatch,
         torch={},
+        lerobot__processor={"RelativeActionsProcessorStep": _RelativeStep},
         lerobot__datasets__recipe={"TrainingRecipe": _StubRecipe},
         lerobot__configs__policies={
             "PreTrainedConfig": SimpleNamespace(from_pretrained=lambda path: cfg)
@@ -467,10 +471,54 @@ def _load(monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True, **c
             "make_pre_post_processors": make_processors,
         },
     )
-    backend = LeRobotBackend()
-    backend.load(str(checkpoint), device="cpu", dtype="auto", rtc=None)
+    backend = backend or LeRobotBackend()
+    backend.load(str(checkpoint), device="cpu", dtype="auto", rtc=rtc)
     seen["cfg"], seen["specs"] = cfg, backend.specs
     return seen
+
+
+class _RelativeStep:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+
+_RTC_ON = SimpleNamespace(enabled=True, execution_horizon=7)
+
+
+def test_load_refuses_a_relative_action_checkpoint_under_rtc(monkeypatch, tmp_path):
+    configured = []
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: configured.append(a))
+    backend = LeRobotBackend()
+    with pytest.raises(ConfigError, match=r"relative-action.*rtc\.enabled"):
+        _load(
+            monkeypatch, tmp_path, "smolvla", backend=backend, rtc=_RTC_ON,
+            supports_rtc=True, processor_steps=[_RelativeStep(enabled=True)],
+        )
+    assert backend.specs is None
+    assert backend._policy is None and backend._preprocessor is None
+    assert backend._rtc_enabled is False
+    assert configured == []
+
+
+@pytest.mark.parametrize(
+    "rtc,supports_rtc,enabled,rtc_enabled",
+    [
+        (None, True, True, False),  # relative actions without RTC
+        (_RTC_ON, True, False, True),  # the step is there but off, as in every pi05 base
+        (_RTC_ON, False, True, False),  # RTC the policy lacks is only ignored
+    ],
+    ids=["rtc-off", "step-disabled", "rtc-unsupported"],
+)
+def test_load_accepts_every_other_combination_of_rtc_and_relative_actions(
+    monkeypatch, tmp_path, rtc, supports_rtc, enabled, rtc_enabled
+):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    specs = _load(
+        monkeypatch, tmp_path, "smolvla", rtc=rtc, supports_rtc=supports_rtc,
+        processor_steps=[_RelativeStep(enabled)],
+    )["specs"]
+    assert specs.rtc_enabled is rtc_enabled
+    assert specs.relative_actions is enabled
 
 
 _RECIPE_STEPS = ("fineart_vla_text_tokenizer", "action_tokenizer_processor", "device_processor")

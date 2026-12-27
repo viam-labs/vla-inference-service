@@ -129,15 +129,6 @@ class LeRobotBackend:
         policy.to(resolved_device)
         policy.eval()
 
-        supports_rtc = bool(policy.supports_rtc())
-        if rtc is not None and rtc.enabled:
-            if not supports_rtc:
-                LOGGER.warning("rtc configured but %s does not support it; ignoring", cfg.type)
-            else:
-                self._configure_rtc(policy, rtc)
-                self._rtc_enabled = True
-                self._execution_horizon = rtc.execution_horizon
-
         # The device override is mandatory, not cosmetic. With `pretrained_path`,
         # the processor pipeline is deserialized from the checkpoint including a
         # DeviceProcessorStep carrying the *training* device. Its __post_init__
@@ -152,6 +143,22 @@ class LeRobotBackend:
             preprocessor_overrides={"device_processor": device_override, **tokenizer_overrides},
             postprocessor_overrides={"device_processor": {"device": "cpu"}},
         )
+
+        # After the processors: they say whether the checkpoint's actions are relative.
+        supports_rtc = bool(policy.supports_rtc())
+        if rtc is not None and rtc.enabled:
+            if not supports_rtc:
+                LOGGER.warning("rtc configured but %s does not support it; ignoring", cfg.type)
+            elif self._detect_relative_actions(preprocessor):
+                raise ConfigError(
+                    "this is a relative-action checkpoint, which cannot run under RTC: the "
+                    "fed-back prefix holds offsets from an old arm pose and this module does not "
+                    "re-anchor them. Set rtc.enabled to false."
+                )
+            else:
+                self._configure_rtc(policy, rtc)
+                self._rtc_enabled = True
+                self._execution_horizon = rtc.execution_horizon
 
         self._policy = policy
         self._preprocessor = preprocessor

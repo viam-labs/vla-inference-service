@@ -1367,10 +1367,14 @@ measure both: `avg_latency_s` and `regime` in the controller's `status` for the 
   the arm driver's own inverse kinematics refuses out-of-range and unreachable targets.
   Obstacle avoidance on that path depends entirely on how the driver implements
   `move_to_position` (see [`action_space`](#action_space)).
-- **Relative-action checkpoints are refused under RTC**, not silently mishandled — RTC's
+- **Relative-action checkpoints are refused under RTC**, not silently mishandled: with
+  `rtc.enabled` on a policy that supports RTC the load fails, and an `infer` carrying
+  `rtc.prev_chunk_left_over` is an error even with it off. RTC's
   prefix would need re-anchoring against the cached raw state that this module does not
   yet implement, and applying guidance in the wrong coordinate frame would produce
   plausible-looking but wrong motion. The controller, which does not run RTC, is unaffected.
+  This covers LeRobot's relative-action step (`specs.relative_actions`); GR00T's built-in
+  relative actions are not that step, so they are accepted, and LeRobot drops their prefix.
 - **No driver-side velocity/acceleration ceilings.** The calls that would carry one —
   `move_through_joint_positions` (via `MoveOptions`) and `move_through_joint_positions_streamed`
   (via each `TrajectoryPoint`'s `KinematicConstraints`) — are reachable on `viam-sdk`

@@ -931,6 +931,30 @@ async def test_infer_rtc_prev_chunk_without_inference_delay_errors(tmp_path):
         })
 
 
+async def test_infer_refuses_an_rtc_prefix_for_a_relative_action_checkpoint(tmp_path):
+    """The prefix reaches the policy even with `rtc.enabled` off."""
+    svc = await _ready_service(tmp_path, action_dim=4, n_action_steps=5, relative_actions=True)
+    request = {
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(
+            np.zeros((224, 224, 3), dtype=np.uint8)
+        )},
+        "state": encode_vector(np.zeros(4, dtype=np.float32)),
+        "task": "t",
+    }
+    calls = svc._backend.call_count
+    prefix = encode_matrix(np.ones((3, 4), dtype=np.float32))
+    with pytest.raises(WireError, match="relative-action"):
+        await svc.do_command(
+            {**request, "rtc": {"inference_delay": 2, "prev_chunk_left_over": prefix}}
+        )
+    assert svc._backend.call_count == calls
+    # Without a prefix there is nothing in the wrong frame.
+    await svc.do_command(request)
+    await svc.do_command({**request, "rtc": {"inference_delay": 2}})
+    assert svc._backend.call_count == calls + 2
+
+
 async def test_infer_rejects_state_length_mismatch(tmp_path):
     svc = await _ready_service(tmp_path, action_dim=4, n_action_steps=5)
     with pytest.raises(Exception, match="state_dim"):
