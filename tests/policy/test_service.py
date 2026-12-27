@@ -952,7 +952,11 @@ async def test_infer_refuses_an_rtc_prefix_for_a_relative_action_checkpoint(tmp_
     # Without a prefix there is nothing in the wrong frame.
     await svc.do_command(request)
     await svc.do_command({**request, "rtc": {"inference_delay": 2}})
-    assert svc._backend.call_count == calls + 2
+    # An empty leftover is no prefix at all.
+    await svc.do_command(
+        {**request, "rtc": {"inference_delay": 2, "prev_chunk_left_over": {"rows": []}}}
+    )
+    assert svc._backend.call_count == calls + 3
 
 
 async def test_infer_rejects_state_length_mismatch(tmp_path):

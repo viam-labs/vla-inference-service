@@ -149,7 +149,7 @@ class LeRobotBackend:
         if rtc is not None and rtc.enabled:
             if not supports_rtc:
                 LOGGER.warning("rtc configured but %s does not support it; ignoring", cfg.type)
-            elif self._detect_relative_actions(preprocessor):
+            elif self._detect_relative_actions(preprocessor, postprocessor):
                 raise ConfigError(
                     "this is a relative-action checkpoint, which cannot run under RTC: the "
                     "fed-back prefix holds offsets from an old arm pose and this module does not "
@@ -168,7 +168,7 @@ class LeRobotBackend:
         self._warned_repeat = False
         self._specs = self._build_specs(
             cfg, policy, supports_rtc, preprocessor, resolved_device, unused_image_features,
-            info=read_dataset_info(checkpoint_dir),
+            postprocessor=postprocessor, info=read_dataset_info(checkpoint_dir),
         )
 
     @staticmethod
@@ -265,7 +265,19 @@ class LeRobotBackend:
         policy.init_rtc_processor()
 
     @staticmethod
-    def _detect_relative_actions(preprocessor) -> bool:
+    def _detect_relative_actions(preprocessor, postprocessor=None) -> bool:
+        # GR00T has no relative-action step: its own decode step makes the groups marked
+        # `rep: relative` absolute, when its `use_relative_action` flag (from the base's
+        # processor files, not `config.use_relative_actions`) is on. Duck-typed, so no
+        # groot import.
+        for step in getattr(postprocessor, "steps", ()):
+            if not getattr(step, "use_relative_action", False):
+                continue
+            modality = getattr(step, "modality_config", None) or {}
+            for group in modality.get("action", {}).get("action_configs", []):
+                rep = group.get("rep") if isinstance(group, dict) else None
+                if str(getattr(rep, "value", rep)).lower() == "relative":
+                    return True
         try:
             from lerobot.processor import RelativeActionsProcessorStep
         except ImportError:  # pragma: no cover - older lerobot
@@ -325,7 +337,7 @@ class LeRobotBackend:
 
     def _build_specs(
         self, cfg, policy, supports_rtc, preprocessor, device, unused_image_features,
-        *, info: dict | None = None,
+        *, postprocessor=None, info: dict | None = None,
     ) -> PolicySpecs:
         input_features = {k: list(v.shape) for k, v in cfg.input_features.items()}
         output_features = {k: list(v.shape) for k, v in cfg.output_features.items()}
@@ -365,7 +377,7 @@ class LeRobotBackend:
             num_steps=getattr(cfg, "num_steps", None),
             supports_rtc=supports_rtc,
             rtc_enabled=self._rtc_enabled,
-            relative_actions=self._detect_relative_actions(preprocessor),
+            relative_actions=self._detect_relative_actions(preprocessor, postprocessor),
             supports_subtasks=self._supports_subtasks(cfg, policy),
             device=device,
             dtype=dtype,

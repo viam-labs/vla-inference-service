@@ -421,7 +421,7 @@ class _StubRecipe:
 
 def _load(
     monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True,
-    backend=None, rtc=None, supports_rtc=False, processor_steps=(), **cfg_fields,
+    backend=None, rtc=None, supports_rtc=False, processor_steps=(), post_steps=(), **cfg_fields,
 ):
     """Run `load` on a fake checkpoint; return what LeRobot was handed."""
     cfg = _fake_cfg(image_keys=["observation.images.top"])
@@ -456,7 +456,7 @@ def _load(
 
     def make_processors(config, **kwargs):
         seen.update(kwargs)
-        return _fake_preprocessor(processor_steps), _fake_preprocessor()
+        return _fake_preprocessor(processor_steps), _fake_preprocessor(post_steps)
 
     _stub_modules(
         monkeypatch,
@@ -519,6 +519,46 @@ def test_load_accepts_every_other_combination_of_rtc_and_relative_actions(
     )["specs"]
     assert specs.rtc_enabled is rtc_enabled
     assert specs.relative_actions is enabled
+
+
+def _groot_decode_step(use_relative_action, *reps):
+    """GrootN17ActionDecodeStep, as far as detection reads it."""
+    return SimpleNamespace(
+        use_relative_action=use_relative_action,
+        modality_config={"action": {"action_configs": [{"rep": r} for r in reps]}},
+    )
+
+
+@pytest.mark.parametrize(
+    "rep", ["relative", "RELATIVE", SimpleNamespace(value="relative")],
+    ids=["str", "upper", "enum"],
+)
+def test_groots_own_relative_actions_are_refused_under_rtc(monkeypatch, tmp_path, rep):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    steps = [_groot_decode_step(True, "absolute", rep)]
+    with pytest.raises(ConfigError, match="relative-action"):
+        _load(monkeypatch, tmp_path, "groot", rtc=_RTC_ON, supports_rtc=True, post_steps=steps)
+    # Without RTC it loads, and says so: `infer` refuses a prefix on this flag.
+    specs = _load(monkeypatch, tmp_path, "groot", supports_rtc=True, post_steps=steps)["specs"]
+    assert specs.relative_actions is True
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        _groot_decode_step(True, "absolute"),
+        _groot_decode_step(False, "relative"),
+        SimpleNamespace(use_relative_action=True, modality_config=None),  # decodes nothing
+    ],
+    ids=["only-absolute-groups", "flag-off", "no-modality-config"],
+)
+def test_groot_absolute_actions_are_not_called_relative(monkeypatch, tmp_path, step):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    specs = _load(
+        monkeypatch, tmp_path, "groot", rtc=_RTC_ON, supports_rtc=True, post_steps=[step]
+    )["specs"]
+    assert specs.relative_actions is False
+    assert specs.rtc_enabled is True
 
 
 _RECIPE_STEPS = ("fineart_vla_text_tokenizer", "action_tokenizer_processor", "device_processor")
