@@ -11,12 +11,17 @@ with no `@pytest.mark.integration` and no checkpoint download.
 
 from __future__ import annotations
 
+import contextlib
+import inspect
+import json
+import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vla.config_util import ConfigError
-from vla.policy.lerobot_backend import LeRobotBackend
+from vla.policy.lerobot_backend import _DTYPE_POLICIES, LeRobotBackend
 
 
 class _FakeFeature:
@@ -383,3 +388,412 @@ def test_build_specs_carries_dataset_info():
 def test_build_specs_without_info_leaves_fields_none():
     specs = _specs(_fake_cfg(image_keys=["observation.images.top"]))
     assert specs.fps is None and specs.state_names is None
+
+
+# ---------------------------------------------------------------------------
+# FineART-VLA: the bundled tokenizer, and text generation. torch and lerobot are
+# stubbed, so these run in the fast suite.
+# ---------------------------------------------------------------------------
+
+
+def _stub_modules(monkeypatch, **modules):
+    for name, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, name.replace("__", "."), SimpleNamespace(**attrs))
+
+
+class _StubRecipe:
+    """TrainingRecipe as `load` uses it; `supervises` names the bindings with a target."""
+
+    def __init__(self, supervises):
+        self._supervises = supervises
+
+    @classmethod
+    def from_dict(cls, data):
+        if "malformed" in data:
+            raise TypeError("unexpected keyword argument 'malformed'")
+        return cls(data.get("supervises", ["subtask"]))
+
+    def prompt_turns(self, binding):
+        if binding not in self._supervises:
+            raise ValueError(f"Recipe has no assistant target turn supervising ${{{binding}}}.")
+        return []
+
+
+def _load(
+    monkeypatch, checkpoint, policy_type, steps=(), *, text_head=True,
+    backend=None, rtc=None, supports_rtc=False, processor_steps=(), post_steps=(), **cfg_fields,
+):
+    """Run `load` on a fake checkpoint; return what LeRobot was handed."""
+    cfg = _fake_cfg(image_keys=["observation.images.top"])
+    cfg.type = policy_type
+    cfg.text_tokenizer_name = "google/paligemma-3b-pt-224"
+    cfg.memory_scratchpad = False
+    for key, value in cfg_fields.items():
+        setattr(cfg, key, value)
+    (checkpoint / "policy_preprocessor.json").write_text(
+        json.dumps({"steps": [{"registry_name": s} for s in steps]})
+    )
+    seen = {}
+
+    class Policy(_FakePolicy):
+        def to(self, device):
+            pass
+
+        def eval(self):
+            pass
+
+        def supports_rtc(self):
+            return supports_rtc
+
+        def supports_text_generation(self):
+            return text_head
+
+    class PolicyClass:
+        @staticmethod
+        def from_pretrained(path, config):
+            seen["tokenizer_name_at_build"] = config.text_tokenizer_name
+            return Policy()
+
+    def make_processors(config, **kwargs):
+        seen.update(kwargs)
+        return _fake_preprocessor(processor_steps), _fake_preprocessor(post_steps)
+
+    _stub_modules(
+        monkeypatch,
+        torch={},
+        lerobot__processor={"RelativeActionsProcessorStep": _RelativeStep},
+        lerobot__datasets__recipe={"TrainingRecipe": _StubRecipe},
+        lerobot__configs__policies={
+            "PreTrainedConfig": SimpleNamespace(from_pretrained=lambda path: cfg)
+        },
+        lerobot__policies__factory={
+            "get_policy_class": lambda kind: PolicyClass,
+            "make_pre_post_processors": make_processors,
+        },
+    )
+    backend = backend or LeRobotBackend()
+    backend.load(str(checkpoint), device="cpu", dtype="auto", rtc=rtc)
+    seen["cfg"], seen["specs"] = cfg, backend.specs
+    return seen
+
+
+class _RelativeStep:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+
+_RTC_ON = SimpleNamespace(enabled=True, execution_horizon=7)
+
+
+def test_load_refuses_a_relative_action_checkpoint_under_rtc(monkeypatch, tmp_path):
+    configured = []
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: configured.append(a))
+    backend = LeRobotBackend()
+    with pytest.raises(ConfigError, match=r"relative-action.*rtc\.enabled"):
+        _load(
+            monkeypatch, tmp_path, "smolvla", backend=backend, rtc=_RTC_ON,
+            supports_rtc=True, processor_steps=[_RelativeStep(enabled=True)],
+        )
+    assert backend.specs is None
+    assert backend._policy is None and backend._preprocessor is None
+    assert backend._rtc_enabled is False
+    assert configured == []
+
+
+@pytest.mark.parametrize(
+    "rtc,supports_rtc,enabled,rtc_enabled",
+    [
+        (None, True, True, False),  # relative actions without RTC
+        (_RTC_ON, True, False, True),  # the step is there but off, as in every pi05 base
+        (_RTC_ON, False, True, False),  # RTC the policy lacks is only ignored
+    ],
+    ids=["rtc-off", "step-disabled", "rtc-unsupported"],
+)
+def test_load_accepts_every_other_combination_of_rtc_and_relative_actions(
+    monkeypatch, tmp_path, rtc, supports_rtc, enabled, rtc_enabled
+):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    specs = _load(
+        monkeypatch, tmp_path, "smolvla", rtc=rtc, supports_rtc=supports_rtc,
+        processor_steps=[_RelativeStep(enabled)],
+    )["specs"]
+    assert specs.rtc_enabled is rtc_enabled
+    assert specs.relative_actions is enabled
+
+
+def _groot_decode_step(use_relative_action, *reps):
+    """GrootN17ActionDecodeStep, as far as detection reads it."""
+    return SimpleNamespace(
+        use_relative_action=use_relative_action,
+        modality_config={"action": {"action_configs": [{"rep": r} for r in reps]}},
+    )
+
+
+@pytest.mark.parametrize(
+    "rep", ["relative", "RELATIVE", SimpleNamespace(value="relative")],
+    ids=["str", "upper", "enum"],
+)
+def test_groots_own_relative_actions_are_refused_under_rtc(monkeypatch, tmp_path, rep):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    steps = [_groot_decode_step(True, "absolute", rep)]
+    with pytest.raises(ConfigError, match="relative-action"):
+        _load(monkeypatch, tmp_path, "groot", rtc=_RTC_ON, supports_rtc=True, post_steps=steps)
+    # Without RTC it loads, and says so: `infer` refuses a prefix on this flag.
+    specs = _load(monkeypatch, tmp_path, "groot", supports_rtc=True, post_steps=steps)["specs"]
+    assert specs.relative_actions is True
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        _groot_decode_step(True, "absolute"),
+        _groot_decode_step(False, "relative"),
+        SimpleNamespace(use_relative_action=True, modality_config=None),  # decodes nothing
+    ],
+    ids=["only-absolute-groups", "flag-off", "no-modality-config"],
+)
+def test_groot_absolute_actions_are_not_called_relative(monkeypatch, tmp_path, step):
+    monkeypatch.setattr(LeRobotBackend, "_configure_rtc", lambda *a: None)
+    specs = _load(
+        monkeypatch, tmp_path, "groot", rtc=_RTC_ON, supports_rtc=True, post_steps=[step]
+    )["specs"]
+    assert specs.relative_actions is False
+    assert specs.rtc_enabled is True
+
+
+_RECIPE_STEPS = ("fineart_vla_text_tokenizer", "action_tokenizer_processor", "device_processor")
+
+
+def test_fineart_loads_its_bundled_tokenizer_everywhere(monkeypatch, tmp_path):
+    (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", _RECIPE_STEPS, recipe={"blend": {}})
+    bundled = str(tmp_path / "tokenizer")
+    assert seen["preprocessor_overrides"] == {
+        "device_processor": {"device": "cpu"},
+        "fineart_vla_text_tokenizer": {"tokenizer_name": bundled},
+        "action_tokenizer_processor": {"paligemma_tokenizer_name": bundled},
+    }
+    assert seen["postprocessor_overrides"] == {"device_processor": {"device": "cpu"}}
+    assert seen["tokenizer_name_at_build"] == bundled
+    assert seen["cfg"].text_tokenizer_name == bundled
+    assert seen["specs"].supports_subtasks is True
+
+
+@pytest.mark.parametrize(
+    "steps,overridden",
+    [
+        # FAST loss disabled at training: no FAST step to redirect.
+        (("fineart_vla_text_tokenizer",), {"fineart_vla_text_tokenizer"}),
+        # No recipe: LeRobot saves the pi0.5 pipeline, with its own text step.
+        (("tokenizer_processor",), {"tokenizer_processor"}),
+    ],
+)
+def test_fineart_only_overrides_steps_the_checkpoint_saved(monkeypatch, tmp_path, steps, overridden):
+    # LeRobot raises on an override for a step the pipeline does not have.
+    (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", steps, recipe=None)
+    assert set(seen["preprocessor_overrides"]) == {"device_processor", *overridden}
+    assert seen["specs"].supports_subtasks is False
+
+
+@pytest.mark.parametrize("policy_type,bundled", [("pi05", True), ("fineart_vla", False)])
+def test_no_tokenizer_overrides_otherwise(monkeypatch, tmp_path, policy_type, bundled):
+    if bundled:
+        (tmp_path / "tokenizer").mkdir()
+    seen = _load(monkeypatch, tmp_path, policy_type, _RECIPE_STEPS, recipe={"blend": {}})
+    assert seen["preprocessor_overrides"] == {"device_processor": {"device": "cpu"}}
+    assert seen["cfg"].text_tokenizer_name == "google/paligemma-3b-pt-224"
+    assert seen["specs"].supports_subtasks is (policy_type == "fineart_vla")
+
+
+@pytest.mark.parametrize(
+    "unsuitable",
+    [
+        # text_loss_weight=0: the head was never supervised, yet the default recipe is there.
+        {"text_head": False},
+        # LeRobot refuses to generate from these on every call.
+        {"memory_scratchpad": True},
+        {"recipe": {"supervises": ["memory"]}},
+        # A recipe this LeRobot cannot parse must not cost the model its `infer`.
+        {"recipe": {"malformed": True}},
+    ],
+    ids=["no-text-head", "memory-scratchpad", "no-subtask-prompt", "unreadable-recipe"],
+)
+def test_fineart_that_cannot_write_subtasks_loads_without_advertising_them(
+    monkeypatch, tmp_path, unsuitable
+):
+    fields = {"recipe": {"blend": {}}, **unsuitable}
+    seen = _load(monkeypatch, tmp_path, "fineart_vla", _RECIPE_STEPS, **fields)
+    assert seen["specs"].policy_type == "fineart_vla"
+    assert seen["specs"].supports_subtasks is False
+
+
+@pytest.mark.differential
+def test_real_recipes_decide_subtask_support():
+    """The stub above stands in for this: LeRobot's own recipe class and default recipe."""
+    pytest.importorskip("lerobot")
+    from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
+
+    policy = SimpleNamespace(supports_text_generation=lambda: True)
+    cfg = FineARTVLAConfig()
+    assert LeRobotBackend._supports_subtasks(cfg, policy) is True
+    cfg.recipe = {
+        "messages": [
+            {"role": "user", "content": "${task}", "stream": "high_level"},
+            {"role": "assistant", "content": "${memory}", "stream": "high_level", "target": True},
+        ]
+    }
+    assert LeRobotBackend._supports_subtasks(cfg, policy) is False
+
+
+def test_fineart_honors_dtype():
+    assert "fineart_vla" in _DTYPE_POLICIES
+
+
+def test_generate_subtask_asks_for_the_next_subtask_of_the_goal(monkeypatch):
+    _stub_modules(
+        monkeypatch,
+        torch={"no_grad": contextlib.nullcontext},
+        lerobot__utils__constants={"QUERY_KIND": "query_kind", "QUERY_TEXT": "query_text"},
+    )
+    backend = LeRobotBackend()
+    seen = {}
+
+    def observation_batch(images, state, task):
+        return {"images": images, "state": state, "task": task}
+
+    def preprocess(batch):
+        seen["batch"] = batch
+        return "preprocessed"
+
+    def select_message(batch, **limits):
+        seen["generated_from"], seen["limits"] = batch, limits
+        return "pick up the cup"
+
+    monkeypatch.setattr(backend, "_observation_batch", observation_batch)
+    backend._preprocessor = preprocess
+    backend._policy = SimpleNamespace(select_message=select_message)
+
+    assert backend.generate_subtask("imgs", "state", "tidy up") == "pick up the cup"
+    assert seen["batch"] == {
+        "images": "imgs", "state": "state", "task": "tidy up",
+        "query_kind": "next_subtask", "query_text": "tidy up",
+    }
+    assert seen["generated_from"] == "preprocessed"
+    # A subtask is a short phrase: no runaway reply, no PaliGemma <locNNNN> drift.
+    assert seen["limits"] == {"max_new_tokens": 32, "suppress_loc_tokens": True}
+
+
+def test_generate_subtask_before_load_errors():
+    with pytest.raises(RuntimeError, match="not loaded"):
+        LeRobotBackend().generate_subtask({}, None, "goal")
+
+
+def _byte_tokenizer(path) -> str:
+    """A local stand-in for the gated PaliGemma tokenizer; decodes back to the exact text."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from transformers import PreTrainedTokenizerFast
+
+    special = {"pad_token": "<pad>", "eos_token": "<eos>", "bos_token": "<bos>"}
+    tokenizer = Tokenizer(models.BPE())
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    tokenizer.train_from_iterator(
+        [""],
+        trainers.BpeTrainer(
+            special_tokens=list(special.values()),
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        ),
+    )
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, **special).save_pretrained(path)
+    return str(path)
+
+
+@pytest.mark.differential
+def test_fineart_text_matches_what_the_default_recipe_trains_on(tmp_path):
+    """Our `infer` and `next_subtask` batches through LeRobot's real preprocessor, against its own
+    training render."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("lerobot")
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
+    from lerobot.policies.fineart_vla.modeling_fineart_vla import FineARTVLAPolicy
+    from lerobot.policies.fineart_vla.processor_fineart_vla import (
+        make_fineart_vla_pre_post_processors,
+    )
+    from transformers import AutoTokenizer
+
+    tokenizer_dir = _byte_tokenizer(tmp_path)
+    cfg = FineARTVLAConfig(
+        text_tokenizer_name=tokenizer_dir,
+        device="cpu",
+        tokenizer_max_length=256,
+        enable_fast_action_loss=False,  # its tokenizer is fitted from a dataset
+    )
+    cfg.input_features = {
+        "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(3,)),
+        "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 8, 8)),
+    }
+    cfg.output_features = {"action": PolicyFeature(type=FeatureType.ACTION, shape=(3,))}
+    unit = {k: -torch.ones(3) for k in ("min", "q01")}
+    unit |= {k: torch.ones(3) for k in ("max", "q99", "std")}
+    unit["mean"] = torch.zeros(3)
+    preprocessor, _ = make_fineart_vla_pre_post_processors(
+        cfg, dataset_stats={"observation.state": unit, "action": unit}
+    )
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
+    rendered = []
+
+    def capture(batch):
+        ids = batch["observation.language.tokens"][0]
+        rendered.append(tokenizer.decode(ids[batch["observation.language.attention_mask"][0]]))
+
+    def predict_action_chunk(batch):
+        capture(batch)
+        return torch.zeros(1, 4, 3)
+
+    def select_message(batch, **limits):
+        # Binds against LeRobot's signature, so a renamed limit fails here.
+        inspect.signature(FineARTVLAPolicy.select_message).bind(None, batch, **limits)
+        capture(batch)
+        return "x"
+
+    backend = LeRobotBackend()
+    backend._device = "cpu"
+    backend._specs = SimpleNamespace(n_obs_steps=1, n_action_steps=4)
+    backend._preprocessor = preprocessor
+    backend._postprocessor = lambda actions: actions
+    backend._policy = SimpleNamespace(
+        predict_action_chunk=predict_action_chunk, select_message=select_message
+    )
+
+    goal, subtask = "put the red block in the bin", "pick up the red block"
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    state = np.array([-0.5, 0.0, 0.5], dtype=np.float32)
+    backend.predict_chunk({"observation.images.top": image}, state, subtask, None)
+    backend.generate_subtask({"observation.images.top": image}, state, goal)
+    infer_text, query_text = rendered
+    assert infer_text == f"User: {subtask}, State: 64 128 192;\n"
+    assert query_text == f"User: {goal}\nAssistant:"
+
+    row = {"camera": None, "tool_calls": None, "timestamp": 0.0}
+    language = [
+        {"role": "assistant", "content": subtask, "style": "subtask", **row},
+        {"role": "user", "content": goal, "style": "task_aug", **row},
+    ]
+    # The recipe blends action and text samples by index; a few indices cover both.
+    for index in range(12):
+        sample = {
+            "observation.images.top": torch.zeros(1, 3, 8, 8),
+            "observation.state": torch.from_numpy(state).unsqueeze(0),
+            "action": torch.zeros(1, 4, 3),
+            "task": [goal],
+            "language_persistent": [language],
+            "language_events": [[]],
+            "timestamp": torch.tensor([0.5]),
+            "index": torch.tensor([index]),
+        }
+        capture(preprocessor(sample))
+
+    trained = set(rendered[2:])
+    assert trained == {infer_text, f"{query_text} {subtask}<eos>\n"}

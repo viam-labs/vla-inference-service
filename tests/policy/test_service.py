@@ -12,7 +12,7 @@ from vla.policy import installer as ins
 from vla.policy.config import PolicyConfig
 from tests.policy.fake_backend import FakePolicyBackend
 from vla.policy.service import VLAPolicy
-from vla.wire import encode_image, encode_matrix, encode_vector, decode_matrix
+from vla.wire import WireError, encode_image, encode_matrix, encode_vector, decode_matrix
 
 
 def _config(attrs: dict) -> ServiceConfig:
@@ -931,6 +931,34 @@ async def test_infer_rtc_prev_chunk_without_inference_delay_errors(tmp_path):
         })
 
 
+async def test_infer_refuses_an_rtc_prefix_for_a_relative_action_checkpoint(tmp_path):
+    """The prefix reaches the policy even with `rtc.enabled` off."""
+    svc = await _ready_service(tmp_path, action_dim=4, n_action_steps=5, relative_actions=True)
+    request = {
+        "command": "infer",
+        "images": {"observation.images.top": encode_image(
+            np.zeros((224, 224, 3), dtype=np.uint8)
+        )},
+        "state": encode_vector(np.zeros(4, dtype=np.float32)),
+        "task": "t",
+    }
+    calls = svc._backend.call_count
+    prefix = encode_matrix(np.ones((3, 4), dtype=np.float32))
+    with pytest.raises(WireError, match="relative-action"):
+        await svc.do_command(
+            {**request, "rtc": {"inference_delay": 2, "prev_chunk_left_over": prefix}}
+        )
+    assert svc._backend.call_count == calls
+    # Without a prefix there is nothing in the wrong frame.
+    await svc.do_command(request)
+    await svc.do_command({**request, "rtc": {"inference_delay": 2}})
+    # An empty leftover is no prefix at all.
+    await svc.do_command(
+        {**request, "rtc": {"inference_delay": 2, "prev_chunk_left_over": {"rows": []}}}
+    )
+    assert svc._backend.call_count == calls + 3
+
+
 async def test_infer_rejects_state_length_mismatch(tmp_path):
     svc = await _ready_service(tmp_path, action_dim=4, n_action_steps=5)
     with pytest.raises(Exception, match="state_dim"):
@@ -1268,3 +1296,112 @@ async def test_an_infer_queued_behind_close_does_not_run_on_the_default_pool(tmp
         await svc.close()
     with pytest.raises(Exception, match="closed"):
         await queued
+
+
+# ---------------------------------------------------------------------------
+# next_subtask: text generation from the same observation `infer` takes.
+# ---------------------------------------------------------------------------
+
+
+def _subtask_cmd(**extra):
+    img = np.zeros((224, 224, 3), dtype=np.uint8)
+    return {
+        "command": "next_subtask",
+        "images": {"observation.images.top": encode_image(img)},
+        "state": encode_vector(np.arange(6, dtype=np.float32)),
+        "goal": "tidy the table",
+        **extra,
+    }
+
+
+async def test_next_subtask_returns_the_generated_text(tmp_path):
+    svc = await _ready_service(tmp_path, subtasks=["pick up the cup", "place the cup"])
+    out = await svc.do_command(_subtask_cmd())
+    assert set(out) == {"text", "compute_s", "server_s"}
+    assert out["text"] == "pick up the cup"
+    assert 0 <= out["compute_s"] <= out["server_s"]
+    assert (await svc.do_command(_subtask_cmd()))["text"] == "place the cup"
+    assert (await svc.do_command(_subtask_cmd()))["text"] == "place the cup"
+    assert svc._backend.last_goal == "tidy the table"
+    images, state = svc._backend.last_obs
+    assert images["observation.images.top"].shape == (224, 224, 3)
+    np.testing.assert_array_equal(state, np.arange(6, dtype=np.float32))
+
+
+@pytest.mark.parametrize("goal", ["", "   ", 3, None])
+async def test_next_subtask_rejects_an_empty_or_non_string_goal(tmp_path, goal):
+    svc = await _ready_service(tmp_path, subtasks=["x"])
+    with pytest.raises(WireError, match="'goal' must be a non-empty string"):
+        await svc.do_command(_subtask_cmd(goal=goal))
+
+
+async def test_next_subtask_rejects_wrong_camera_keys_like_infer(tmp_path):
+    svc = await _ready_service(tmp_path, subtasks=["x"])
+    images = {"observation.images.wrist": encode_image(np.zeros((8, 8, 3), dtype=np.uint8))}
+    errors = []
+    for cmd in (_infer_cmd(images=images), _subtask_cmd(images=images)):
+        with pytest.raises(WireError) as exc:
+            await svc.do_command(cmd)
+        errors.append(str(exc.value))
+    assert errors[0] == errors[1]
+    assert "image_feature_keys" in errors[0]
+
+
+async def test_next_subtask_is_refused_by_a_policy_that_cannot_generate(tmp_path):
+    svc = await _ready_service(tmp_path)
+    assert (await svc.do_command({"command": "specs"}))["supports_subtasks"] is False
+    with pytest.raises(RuntimeError, match="cannot generate subtasks"):
+        await svc.do_command(_subtask_cmd())
+
+
+async def test_next_subtask_refuses_blank_generated_text(tmp_path):
+    svc = await _ready_service(tmp_path, subtasks=["  \n"])
+    with pytest.raises(RuntimeError, match="empty subtask"):
+        await svc.do_command(_subtask_cmd())
+
+
+async def test_next_subtask_before_ready_errors(tmp_path):
+    _make_checkpoint(tmp_path)
+    svc = VLAPolicy("p")
+    svc._backend_factory = lambda: FakePolicyBackend(subtasks=["x"])
+    svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    with pytest.raises(RuntimeError, match="not ready"):
+        await svc.do_command(_subtask_cmd())
+    await svc.await_ready()
+
+
+async def test_next_subtask_and_infer_never_overlap(tmp_path):
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+    threads = set()
+
+    def busy():
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+            threads.add(threading.get_ident())
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+
+    class OverlapBackend(FakePolicyBackend):
+        def predict_chunk(self, *a, **k):
+            busy()
+            return super().predict_chunk(*a, **k)
+
+        def generate_subtask(self, *a, **k):
+            busy()
+            return super().generate_subtask(*a, **k)
+
+    _make_checkpoint(tmp_path)
+    svc = VLAPolicy("p")
+    svc._backend_factory = lambda: OverlapBackend(subtasks=["x"])
+    svc.reconfigure(_config({"model_path": str(tmp_path)}), {})
+    await svc.await_ready()
+    await asyncio.gather(
+        svc.do_command(_infer_cmd()), svc.do_command(_subtask_cmd()), svc.do_command(_infer_cmd())
+    )
+    assert peak == 1
+    assert len(threads) == 1

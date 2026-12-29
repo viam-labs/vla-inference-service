@@ -25,7 +25,7 @@ dependencies = [
 # Installed lazily on a deployed host by vla/policy/installer.py from files that
 # tools/export_requirements.py exports from these extras. `base` is torch +
 # LeRobot with no LeRobot extras; each per-type extra adds only that type's deps.
-# Bump all seven lerobot pins together; `uv lock` errors if they differ.
+# Bump all ten lerobot pins together; `uv lock` errors if they differ.
 base = [
     # Direct deps so [tool.uv.sources] below applies (uv ignores sources for transitive deps).
     "torch",
@@ -39,11 +39,13 @@ pi = ["lerobot[pi] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd
 cosmos3 = ["lerobot[cosmos3] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 groot = ["lerobot[groot] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 xvla = ["lerobot[xvla] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
+# dataset: the recipe code imports LeRobot's dataset package at inference.
+fineart_vla = ["lerobot[fineart_vla,dataset] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee"]
 # Everything, for development, CI and the differential tests.
 lerobot = [
     "torch",
     "torchvision",
-    "lerobot[smolvla,evo1,diffusion,pi,cosmos3,groot,xvla] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee",
+    "lerobot[smolvla,evo1,diffusion,pi,cosmos3,groot,xvla,fineart_vla,dataset] @ git+https://github.com/huggingface/lerobot@02655292cdadd7dd2f8fc5daa31a7437b44354ee",
 ]
 
 [dependency-groups]

@@ -71,8 +71,8 @@ The two settings most likely to bite you are `state_units`/`action_units` (see
 | `model_revision` | string | `"main"` | Hub revision/tag/commit SHA. Ignored for `model_path`. |
 | `hf_token_env` | string | — | The **name** of an environment variable holding a Hugging Face token — never the token itself. Machine configs are readable by anyone with fleet access. |
 | `device` | `auto` \| `cuda` \| `mps` \| `cpu` | `"auto"` | `auto` tries cuda → mps → cpu, first available. Covers all three deployment targets with no per-machine edits. |
-| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `cosmos3_edge`, `cosmos3_nano`, `groot`, `xvla` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
-| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05 and cosmos3_edge, or `num_inference_timesteps` for evo1 and groot (GR00T N1.7 ships `4`), or `num_denoising_steps` for xvla (ships `10`). For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
+| `dtype` | `auto` \| `float32` \| `bfloat16` \| `float16` | `"auto"` | Applied to policies that read a config `dtype` when building the model: `pi05`, `fineart_vla`, `cosmos3_edge`, `cosmos3_nano`, `groot`, `xvla` (float32 or bfloat16 only; `float16` is refused). Ignored with a warning for other policies (act, diffusion, smolvla), which keep the checkpoint's dtype. `auto` never changes it. **bfloat16 is recommended on MPS for pi05 and cosmos3_edge**: pi05 is about 14.5 GB in float32 on a 24 GB Mac. |
+| `num_steps` | integer, 1–1000 | — (the checkpoint's own) | Overrides the policy's flow-matching / denoising step count (smolvla ships `10`). Maps to the config's `num_steps`, `num_inference_steps` for diffusion, pi05, fineart_vla and cosmos3_edge, or `num_inference_timesteps` for evo1 and groot (GR00T N1.7 ships `4`), or `num_denoising_steps` for xvla (ships `10`). For diffusion it must not exceed the policy's `num_train_timesteps` (default 100) or diffusers rejects it at warmup; with the default DDPM scheduler, fewer steps means strided DDPM, which degrades quality more than DDIM would. Inference latency scales roughly linearly with it; see [Cutting inference latency](#cutting-inference-latency-num_steps). Refused at load for a policy type that has no such setting. |
 | `warmup_inferences` | integer, 0–100 | `2` | Throwaway inferences run on synthetic input at load, before `status` reports `ready`. First-call latency on a cold GPU is often several times steady-state. |
 | `load_timeout_s` | number, 0.001–86400 | `1800` | Bounds checkpoint-resolve + install, and then load + warmup once no other policy in the module is loading (waiting for that turn is not counted). A hang (stuck download, wedged deserialize) becomes `state: failed` with a message instead of `loading` forever. |
 | `rtc.enabled` | boolean | `false` | Enables the RTC processor on the policy, if the checkpoint supports it (ignored with a logged warning otherwise). |
@@ -136,8 +136,8 @@ Two smaller notes:
 
 ### DoCommand
 
-Every request names its command in a `"command"` field. `infer`, `specs`, and `reset`
-return an error unless `status` reports `ready`.
+Every request names its command in a `"command"` field. `infer`, `next_subtask`, `specs`, and
+`reset` return an error unless `status` reports `ready`.
 
 #### `status`
 
@@ -192,7 +192,8 @@ controller's `cameras`, `state_joint_indices`, and `gripper` have to line up wit
   "rtc_enabled": false,
   "relative_actions": false,
   "device": "cuda",
-  "dtype": "bfloat16"
+  "dtype": "bfloat16",
+  "supports_subtasks": false
 }
 ```
 
@@ -211,6 +212,10 @@ When the checkpoint directory contains LeRobot's `meta/info.json` (the training 
 ships it), `specs` also reports `fps` and `state_names`. The controller uses
 them to infer `cameras` (given as a list of names) and `state_joint_indices` (omitted). It
 only warns when `fps` differs from its own, and never overrides it.
+
+`supports_subtasks` says whether [`next_subtask`](#next_subtask) works with this checkpoint:
+true for a `fineart_vla` checkpoint whose recipe has a subtask prompt, trained with the text
+loss on (`text_loss_weight > 0`) and without `memory_scratchpad`.
 
 #### `infer`
 
@@ -289,6 +294,16 @@ the Hub.
 Diffusion (`policy_type: "diffusion"`) is supported; the module's `lerobot` extra installs
 `diffusers` for it.
 
+FineART-VLA (`fineart_vla`, from the `fineart_vla` extra) is π0.5 with a language head that writes
+subtasks (see [`next_subtask`](#next_subtask)). Its checkpoint names the gated
+`google/paligemma-3b-pt-224` tokenizer; a `tokenizer/` folder in the checkpoint directory is used
+instead, so the machine needs no Hugging Face token. Without that folder LeRobot downloads the
+named repo.
+
+The default training recipe conditions FineART-VLA's actions on subtasks only, so a plain
+[`start`](#start) sends the full task as an action prompt the model never saw: use
+[`self_driven`](#self-driven-runs), or give a trained subtask as `task`.
+
 RTC callers add an optional `rtc` object:
 
 ```json
@@ -303,6 +318,29 @@ RTC callers add an optional `rtc` object:
   }
 }
 ```
+
+#### `next_subtask`
+
+The next step towards a goal, as text, for a policy whose `specs.supports_subtasks` is true
+(others return an error). `images` and `state` are what [`infer`](#infer) takes; `goal` is the
+overall task. Send the returned `text` as `infer`'s `task`.
+
+```json
+{
+  "command": "next_subtask",
+  "images": { "...": {} },
+  "state": { "values": [] },
+  "goal": "tidy the table"
+}
+```
+
+```json
+{ "text": "pick up the cup", "compute_s": 0.8, "server_s": 0.81 }
+```
+
+It runs on the same model as `infer`, one call at a time, so an `infer` sent meanwhile waits.
+An empty reply from the model is an error. The first `next_subtask` after loading is slower,
+because warm-up only covers `infer`.
 
 #### `reset`
 
@@ -319,7 +357,7 @@ Clears any cached backend state. Useful between episodes.
 ### Worked config examples
 
 Loading happens in a **background task** — `reconfigure()` validates and returns
-immediately, even for a multi-GB hub download. `infer`/`specs`/`reset` return an error
+immediately, even for a multi-GB hub download. `infer`/`next_subtask`/`specs`/`reset` return an error
 until `status` reports `ready`.
 
 **1. Local checkpoint directory:**
@@ -380,7 +418,8 @@ backoff for up to `policy_ready_timeout_s`.
 | `smooth_rows` | odd integer, or 0 | `7`, `0` under `delta-ee` | Rows in the zero-phase quadratic (Savitzky–Golay) filter applied to each chunk as it lands. Removes tick-to-tick jitter in the policy's output without adding lag. `0` turns it off. See [Execution timing](#execution-timing). |
 | `starvation_grace_ticks` | integer | `3` | How many consecutive bad ticks the loop tolerates before halting. Counts consecutive tick *failures* (when `stop_on_error` is `false`) and, under `delta-ee`, consecutive `move_to_position` refusals. Waiting for a chunk is never fatal and never counted here; see `starved_ticks`. |
 | `policy_ready_timeout_s` | integer | `600` | How long, in the background, `start` waits for a cold policy before giving up. |
-| `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Raise it for a slow policy. |
+| `inference_timeout_s` | number, > 0 | `30` | How long the loop waits for a chunk (and for the pre-motion warm-up inference) before failing the run. Also bounds each subtask prediction of a [self-driven](#self-driven-runs) run. Raise it for a slow policy. |
+| `subtask_interval_s` | number, > 0 | `3` | [Self-driven](#self-driven-runs) runs only: seconds from one subtask prediction finishing to the next starting. A longer interval does not make a slow prediction fit: see [Self-driven runs](#self-driven-runs). |
 | `rpc_timeout_s` | number, > 0 | `max(2, 10/fps)`; `max(5, 10/fps)` under `delta-ee` or with a `do_command` gripper | Bound on each per-tick arm and gripper RPC. The higher floor covers `move_to_position`'s motion planning and a gripper `set` that blocks until the jaws stop. A timed-out read (`get_joint_positions`, gripper read, `get_end_position`) skips the tick and counts toward `starvation_grace_ticks`; a timed-out move or write stops the run and the arm. Read timeouts are tolerated up to `starvation_grace_ticks` even with `stop_on_error: true`: a slow read only delays the tick while the arm holds its last target. Raise it for a remote or WebRTC connection with latency spikes. A tick more than `2 × rpc_timeout_s` late stops the run: the process was frozen or starved (no RPC timeout fires while nothing runs), so it errors rather than resuming from a stale chunk. |
 | `state_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit of the state vector sent to the policy. `"normalized"` is not yet supported — see [Limitations](#limitations). Under `delta-ee` this is per-segment; see [Units](#units). |
 | `action_units` | `degrees` \| `radians`, or an object under `delta-ee` | `"degrees"` | Unit the policy's action is expressed in. Per-segment under `delta-ee`. |
@@ -608,6 +647,66 @@ ready or for the arm to move, so poll `status` to see what actually happened.
 
 `task` is optional and overrides the configured default for this run.
 
+`self_driven` (boolean, default `false`) makes `task` the goal and has the policy write the
+instruction: see [Self-driven runs](#self-driven-runs).
+
+```json
+{ "command": "start", "task": "tidy the table", "self_driven": true }
+```
+
+#### `set_instruction`
+
+Replaces the task text `infer` is sent, for a person or an outside planner to steer a run.
+Valid while a run is `waiting_for_policy` or `running`, self-driven or not; `text` must be a
+non-blank string. In a self-driven run it also suspends the policy's own predictions, and one
+already in flight is discarded.
+
+```json
+{ "command": "set_instruction", "text": "put the cup down" }
+```
+
+```json
+{ "ok": true }
+```
+
+The next `infer` carries the new text. Actions already planned or in flight for the old one
+still play out through the usual chunk overlap; the arm is neither held nor flushed.
+
+#### `resume_self_driven`
+
+Hands a run started with `self_driven` back to the policy, which predicts at once from the
+original goal. The `set_instruction` text stays in use until that prediction lands.
+
+```json
+{ "command": "resume_self_driven" }
+```
+
+```json
+{ "ok": true }
+```
+
+#### Self-driven runs
+
+The policy's [`specs.supports_subtasks`](#specs) must be true. The controller asks it for a
+subtask with [`next_subtask`](#next_subtask) before anything moves, sends that text as `infer`'s
+task, then asks again every `subtask_interval_s` in the background, so predictions never block a
+tick.
+
+- `start` returns before the policy is ready, so an unsupported policy or a failed first
+  prediction shows up as `state: "error"` with the reason in `last_error`, not as an error
+  reply to `start`. The arm is not moved.
+- A later failure (an error, an empty reply, or no answer within `inference_timeout_s`) keeps the
+  current instruction, counts in `subtask_failures`, sets `last_error`, and the run goes on. It
+  does so however many fail in a row, so watch `instruction_age_s`.
+- The policy runs one model call at a time, so an `infer` sent during a prediction waits for it,
+  and that wait is part of its latency. What matters is the `infer` and `next_subtask` round trips
+  *together* against the chunk's playing time (`n_action_steps / fps`): with 20 actions at 10 Hz,
+  the [switch to `sequential`](#execution-timing) comes at about 0.8 s combined. The regime uses
+  the worst of the last five latencies, so one collision counts for five inferences. If it shows up
+  as `starved_ticks` or a `sequential` `regime`, first make `infer` faster (fewer
+  [`num_steps`](#cutting-inference-latency-num_steps)). A longer `subtask_interval_s` makes
+  collisions rarer but may not prevent the switch.
+
 #### `stop`
 
 Halts the loop. The arm stays where it is.
@@ -644,7 +743,13 @@ The one command to watch while a loop runs.
   "arm_write": "setpoint",
   "stream_interp": "linear",
   "stream_points_sent": 0,
-  "last_error": ""
+  "last_error": "",
+  "goal": "tidy the table",
+  "instruction": "pick up the cup",
+  "instruction_source": "policy",
+  "instruction_age_s": 1.4,
+  "self_driven": true,
+  "subtask_failures": 0
 }
 ```
 
@@ -683,6 +788,15 @@ What to read it for:
   for a chunk is not counted; see `starved_ticks`.
 - `last_error` — non-empty after a failed tick, even when `stop_on_error` is `false` and
   the loop kept going.
+- `goal` — the task text given to `start` (or the configured `task`).
+- `instruction` — the task `infer` is being sent now.
+- `instruction_source` — who set it: `task` (`start`), `policy` (a subtask prediction) or
+  `command` (`set_instruction`). Empty, like `goal` and `instruction`, before the first run.
+- `instruction_age_s` — seconds since it was last set. A prediction that repeats the current
+  text resets it.
+- `self_driven` — whether the policy is choosing the instruction: `false` on a plain run,
+  from `set_instruction` until `resume_self_driven`, and once the run has ended.
+- `subtask_failures` — failed subtask predictions after the first, this run.
 - `arm_write` — `"setpoint"` or `"stream"`, echoing the configured value.
 - `stream_interp` — `"linear"` or `"cubic"`, echoing the configured value (labels A/B runs).
 - `stream_points_sent` — cumulative `TrajectoryPoint`s sent under `arm_write: "stream"`;
@@ -1253,7 +1367,9 @@ measure both: `avg_latency_s` and `regime` in the controller's `status` for the 
   the arm driver's own inverse kinematics refuses out-of-range and unreachable targets.
   Obstacle avoidance on that path depends entirely on how the driver implements
   `move_to_position` (see [`action_space`](#action_space)).
-- **Relative-action checkpoints are refused under RTC**, not silently mishandled — RTC's
+- **Relative-action checkpoints are refused under RTC**, not silently mishandled: with
+  `rtc.enabled` on a policy that supports RTC the load fails, and an `infer` carrying
+  rows in `rtc.prev_chunk_left_over` is an error even with it off. RTC's
   prefix would need re-anchoring against the cached raw state that this module does not
   yet implement, and applying guidance in the wrong coordinate frame would produce
   plausible-looking but wrong motion. The controller, which does not run RTC, is unaffected.
@@ -1262,10 +1378,10 @@ measure both: `avg_latency_s` and `regime` in the controller's `status` for the 
   (via each `TrajectoryPoint`'s `KinematicConstraints`) — are reachable on `viam-sdk`
   >= 0.82.0, but this module sets no constraint on them, so the velocity bound still
   lives entirely in the safety layer's per-tick clamp (see [Safety](#safety)).
-- **`dtype` only applies to pi05 and cosmos3.** Casting weights after load with
+- **`dtype` only applies to pi05, fineart_vla, cosmos3 and xvla.** Casting weights after load with
   `policy.to(dtype=...)` breaks inference (the deserialized `DeviceProcessorStep` has
   `float_dtype=None` and keeps emitting float32), so `dtype` is instead set on the config before
-  `from_pretrained`, which only pi05 and cosmos3 honor. Other policies log a warning and keep
+  `from_pretrained`, which only those policies honor. Other policies log a warning and keep
   the checkpoint's dtype. pi0 and evo1 also read `config.dtype` but are left out on purpose until
   they have been tested, so the module ignores `dtype` for them with a warning.
 

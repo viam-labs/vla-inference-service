@@ -1304,3 +1304,14 @@ def test_ee_pose_limbs_reject_joint_limits():
     raw["limbs"][0]["joint_limits_degs"] = [[-1, 1]]
     with pytest.raises(ConfigError, match=r"limbs\[0\]\.joint_limits_degs.*joints"):
         ControllerConfig.parse(raw)
+
+
+def test_subtask_interval_defaults_to_three_seconds():
+    assert ControllerConfig.parse(BASE).subtask_interval_s == 3.0
+    assert ControllerConfig.parse({**BASE, "subtask_interval_s": 1.5}).subtask_interval_s == 1.5
+
+
+@pytest.mark.parametrize("value", [0, -1.0, "3", True, float("nan")])
+def test_rejects_a_subtask_interval_that_is_not_positive(value):
+    with pytest.raises(ConfigError, match="subtask_interval_s"):
+        ControllerConfig.parse({**BASE, "subtask_interval_s": value})

@@ -6,7 +6,9 @@ config, and reports status even when torch is unavailable.
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -72,7 +74,15 @@ def _select_device(requested: str) -> str:
 # Policies whose modeling reads `config.dtype` when building the model, and whose configs
 # reject anything but float32/bfloat16. Every PreTrainedConfig inherits a `dtype` field
 # (default None), so hasattr() alone would also match act/diffusion/smolvla, which ignore it.
-_DTYPE_POLICIES = frozenset({"pi05", "cosmos3_edge", "cosmos3_nano", "xvla"})
+_DTYPE_POLICIES = frozenset({"pi05", "fineart_vla", "cosmos3_edge", "cosmos3_nano", "xvla"})
+
+# Which argument of each saved processor step names the text tokenizer. FineART-VLA saves the
+# first two (tokenizer_processor instead of the first when trained without a recipe).
+_TOKENIZER_ARGS = {
+    "fineart_vla_text_tokenizer": "tokenizer_name",
+    "tokenizer_processor": "tokenizer_name",
+    "action_tokenizer_processor": "paligemma_tokenizer_name",
+}
 
 
 class LeRobotBackend:
@@ -111,21 +121,13 @@ class LeRobotBackend:
         self._check_history_supported(cfg)
         self._apply_num_steps(cfg, num_steps)
         self._apply_dtype(cfg, dtype)
+        tokenizer_overrides = self._use_bundled_tokenizer(cfg, checkpoint_dir)
         policy_cls = get_policy_class(cfg.type)
         policy = policy_cls.from_pretrained(checkpoint_dir, config=cfg)
 
         resolved_device = _select_device(device)
         policy.to(resolved_device)
         policy.eval()
-
-        supports_rtc = bool(policy.supports_rtc())
-        if rtc is not None and rtc.enabled:
-            if not supports_rtc:
-                LOGGER.warning("rtc configured but %s does not support it; ignoring", cfg.type)
-            else:
-                self._configure_rtc(policy, rtc)
-                self._rtc_enabled = True
-                self._execution_horizon = rtc.execution_horizon
 
         # The device override is mandatory, not cosmetic. With `pretrained_path`,
         # the processor pipeline is deserialized from the checkpoint including a
@@ -138,9 +140,25 @@ class LeRobotBackend:
         preprocessor, postprocessor = make_pre_post_processors(
             cfg,
             pretrained_path=checkpoint_dir,
-            preprocessor_overrides={"device_processor": device_override},
+            preprocessor_overrides={"device_processor": device_override, **tokenizer_overrides},
             postprocessor_overrides={"device_processor": {"device": "cpu"}},
         )
+
+        # After the processors: they say whether the checkpoint's actions are relative.
+        supports_rtc = bool(policy.supports_rtc())
+        if rtc is not None and rtc.enabled:
+            if not supports_rtc:
+                LOGGER.warning("rtc configured but %s does not support it; ignoring", cfg.type)
+            elif self._detect_relative_actions(preprocessor, postprocessor):
+                raise ConfigError(
+                    "this is a relative-action checkpoint, which cannot run under RTC: the "
+                    "fed-back prefix holds offsets from an old arm pose and this module does not "
+                    "re-anchor them. Set rtc.enabled to false."
+                )
+            else:
+                self._configure_rtc(policy, rtc)
+                self._rtc_enabled = True
+                self._execution_horizon = rtc.execution_horizon
 
         self._policy = policy
         self._preprocessor = preprocessor
@@ -150,7 +168,7 @@ class LeRobotBackend:
         self._warned_repeat = False
         self._specs = self._build_specs(
             cfg, policy, supports_rtc, preprocessor, resolved_device, unused_image_features,
-            info=read_dataset_info(checkpoint_dir),
+            postprocessor=postprocessor, info=read_dataset_info(checkpoint_dir),
         )
 
     @staticmethod
@@ -207,6 +225,26 @@ class LeRobotBackend:
         cfg.dtype = getattr(torch, dtype)
 
     @staticmethod
+    def _use_bundled_tokenizer(cfg, checkpoint_dir: str) -> dict[str, dict[str, str]]:
+        """Point FineART-VLA at the `tokenizer/` its package carries.
+
+        The checkpoint names a gated Hub repo, and a robot has no token. Sets
+        `cfg.text_tokenizer_name`, which text generation reads, and returns the
+        preprocessor overrides for the steps that load it by name.
+        """
+        bundled = Path(checkpoint_dir) / "tokenizer"
+        if cfg.type != "fineart_vla" or not bundled.is_dir():
+            return {}
+        cfg.text_tokenizer_name = str(bundled)
+        saved = json.loads((Path(checkpoint_dir) / "policy_preprocessor.json").read_text())
+        # Only the steps actually saved: LeRobot raises on an override that matches none.
+        return {
+            name: {_TOKENIZER_ARGS[name]: str(bundled)}
+            for name in (step.get("registry_name") for step in saved["steps"])
+            if name in _TOKENIZER_ARGS
+        }
+
+    @staticmethod
     def _configure_rtc(policy, rtc) -> None:
         """Inject an RTCConfig and rewire the processor onto the loaded model.
 
@@ -227,7 +265,19 @@ class LeRobotBackend:
         policy.init_rtc_processor()
 
     @staticmethod
-    def _detect_relative_actions(preprocessor) -> bool:
+    def _detect_relative_actions(preprocessor, postprocessor=None) -> bool:
+        # GR00T has no relative-action step: its own decode step makes the groups marked
+        # `rep: relative` absolute, when its `use_relative_action` flag (from the base's
+        # processor files, not `config.use_relative_actions`) is on. Duck-typed, so no
+        # groot import.
+        for step in getattr(postprocessor, "steps", ()):
+            if not getattr(step, "use_relative_action", False):
+                continue
+            modality = getattr(step, "modality_config", None) or {}
+            for group in modality.get("action", {}).get("action_configs", []):
+                rep = group.get("rep") if isinstance(group, dict) else None
+                if str(getattr(rep, "value", rep)).lower() == "relative":
+                    return True
         try:
             from lerobot.processor import RelativeActionsProcessorStep
         except ImportError:  # pragma: no cover - older lerobot
@@ -264,9 +314,30 @@ class LeRobotBackend:
             return None
         return [height, width]
 
+    @staticmethod
+    def _supports_subtasks(cfg, policy) -> bool:
+        """Whether this checkpoint can write a subtask that is fit to send to a robot."""
+        # Without a recipe LeRobot builds the pi0.5 pipeline, which ignores the query.
+        if cfg.type != "fineart_vla" or cfg.recipe is None:
+            return False
+        # An unsupervised text head (text_loss_weight=0) still generates, just not instructions;
+        # a memory checkpoint's replies need a controller this module does not have.
+        if not policy.supports_text_generation() or cfg.memory_scratchpad:
+            return False
+        try:
+            from lerobot.datasets.recipe import TrainingRecipe
+
+            TrainingRecipe.from_dict(cfg.recipe).prompt_turns("subtask")
+        except Exception as exc:  # noqa: BLE001 -- a bad recipe must not stop `infer` loading
+            LOGGER.warning(
+                "subtask generation is off: no subtask prompt in the checkpoint's recipe (%s)", exc
+            )
+            return False
+        return True
+
     def _build_specs(
         self, cfg, policy, supports_rtc, preprocessor, device, unused_image_features,
-        *, info: dict | None = None,
+        *, postprocessor=None, info: dict | None = None,
     ) -> PolicySpecs:
         input_features = {k: list(v.shape) for k, v in cfg.input_features.items()}
         output_features = {k: list(v.shape) for k, v in cfg.output_features.items()}
@@ -306,7 +377,8 @@ class LeRobotBackend:
             num_steps=getattr(cfg, "num_steps", None),
             supports_rtc=supports_rtc,
             rtc_enabled=self._rtc_enabled,
-            relative_actions=self._detect_relative_actions(preprocessor),
+            relative_actions=self._detect_relative_actions(preprocessor, postprocessor),
+            supports_subtasks=self._supports_subtasks(cfg, policy),
             device=device,
             dtype=dtype,
             **(info or {}),
@@ -336,6 +408,52 @@ class LeRobotBackend:
         if self._policy is None:
             raise RuntimeError("backend not loaded")
 
+        batch = self._observation_batch(images, state, task)
+
+        kwargs = {}
+        if rtc_kwargs:
+            prefix = rtc_kwargs.get("prev_chunk_left_over")
+            if prefix is not None and prefix.size:
+                # Must match execution_horizon, or denoise_step silently shrinks
+                # the horizon to the prefix length and changes the guidance weights.
+                prefix = normalize_prefix_length(prefix, self._execution_horizon)
+                kwargs["prev_chunk_left_over"] = torch.from_numpy(prefix).to(self._device)
+            kwargs["inference_delay"] = int(rtc_kwargs.get("inference_delay", 0))
+
+        with torch.no_grad():
+            preprocessed = self._preprocessor(batch)
+            actions = self._policy.predict_action_chunk(preprocessed, **kwargs)
+            raw = actions.squeeze(0).clone()
+            processed = self._postprocessor(actions).squeeze(0)
+
+        return (
+            processed[: self._specs.n_action_steps].float().cpu().numpy().astype(np.float32),
+            raw.float().cpu().numpy().astype(np.float32),
+        )
+
+    def generate_subtask(self, images, state, goal: str) -> str:
+        """Ask the policy's language head for the next subtask towards `goal`."""
+        if self._policy is None:
+            raise RuntimeError("backend not loaded")
+
+        import torch
+        from lerobot.utils.constants import QUERY_KIND, QUERY_TEXT
+
+        batch = self._observation_batch(images, state, goal)
+        # The checkpoint's recipe step renders these into the prompt it was trained on.
+        batch[QUERY_KIND] = "next_subtask"
+        batch[QUERY_TEXT] = goal
+        with torch.no_grad():
+            # Not generate_text, which takes no limits: a subtask is a short phrase, and
+            # the PaliGemma prior drifts to <locNNNN> tokens.
+            return self._policy.select_message(
+                self._preprocessor(batch), max_new_tokens=32, suppress_loc_tokens=True
+            )
+
+    def _observation_batch(self, images, state, task: str) -> dict[str, Any]:
+        """One observation as the preprocessor takes it."""
+        import torch
+
         n_obs = self._specs.n_obs_steps
         stacked = self._time_axis
         batch: dict[str, Any] = {"task": task}
@@ -359,27 +477,7 @@ class LeRobotBackend:
         batch["observation.state"] = (s.unsqueeze(0) if stacked else s[0].unsqueeze(0)).to(
             self._device
         )
-
-        kwargs = {}
-        if rtc_kwargs:
-            prefix = rtc_kwargs.get("prev_chunk_left_over")
-            if prefix is not None and prefix.size:
-                # Must match execution_horizon, or denoise_step silently shrinks
-                # the horizon to the prefix length and changes the guidance weights.
-                prefix = normalize_prefix_length(prefix, self._execution_horizon)
-                kwargs["prev_chunk_left_over"] = torch.from_numpy(prefix).to(self._device)
-            kwargs["inference_delay"] = int(rtc_kwargs.get("inference_delay", 0))
-
-        with torch.no_grad():
-            preprocessed = self._preprocessor(batch)
-            actions = self._policy.predict_action_chunk(preprocessed, **kwargs)
-            raw = actions.squeeze(0).clone()
-            processed = self._postprocessor(actions).squeeze(0)
-
-        return (
-            processed[: self._specs.n_action_steps].float().cpu().numpy().astype(np.float32),
-            raw.float().cpu().numpy().astype(np.float32),
-        )
+        return batch
 
     def _history(self, value, n_obs: int, what: str) -> list:
         """One observation or a list of `n_obs` (oldest first) -> list of `n_obs`."""

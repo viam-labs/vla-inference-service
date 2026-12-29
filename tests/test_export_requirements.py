@@ -88,6 +88,8 @@ def test_export_against_the_real_lock(tmp_path):
     assert {"torch", "torchvision", "lerobot"} <= names["base"]
     assert "num2words" in names["smolvla"]
     assert "diffusers" in names["diffusion"]
+    # LeRobot's recipe code imports its dataset package at inference.
+    assert {"datasets", "av"} <= names["fineart_vla"]
     for p in files.values():
         assert "--index-url" not in p.read_text()
         assert "--extra-index-url" not in p.read_text()
