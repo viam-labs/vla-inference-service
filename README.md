@@ -339,8 +339,9 @@ overall task. Send the returned `text` as `infer`'s `task`.
 ```
 
 It runs on the same model as `infer`, one call at a time, so an `infer` sent meanwhile waits.
-An empty reply from the model is an error. The first `next_subtask` after loading is slower,
-because warm-up only covers `infer`.
+An empty reply from the model is an error. The reply is capped at 32 tokens, and a longer subtask
+is cut off there without an error. The first `next_subtask` after loading is slower, because
+warm-up only covers `infer`.
 
 #### `reset`
 
@@ -671,6 +672,9 @@ already in flight is discarded.
 
 The next `infer` carries the new text. Actions already planned or in flight for the old one
 still play out through the usual chunk overlap; the arm is neither held nor flushed.
+So an instruction that just misses an `infer` can take about a chunk's playing time
+(`n_action_steps / fps`, 2 s for 20 actions at 10 Hz) to affect the arm, and planners must allow
+for that.
 
 #### `resume_self_driven`
 
@@ -709,7 +713,8 @@ tick.
 
 #### `stop`
 
-Halts the loop. The arm stays where it is.
+Halts the loop. The arm stays where it is. A `start` sent before `stop` has returned is refused;
+send it again once `stop` returns.
 
 ```json
 { "command": "stop" }

@@ -4200,3 +4200,223 @@ async def test_reconfigure_during_a_warm_up_that_surfaces_as_an_error_stays_idle
     await asyncio.sleep(0.1)
     assert svc._task.done()
     assert (await _status(svc))["state"] == "idle"
+
+
+# ---------------------------------------------------------------------------
+# start while a stop is still finishing
+# ---------------------------------------------------------------------------
+
+
+class _SlowStopArm(FakeArm):
+    """`stop` takes `stop_s`, then raises `stop_error` if set."""
+
+    def __init__(self, stop_s=0.2, stop_error=None, **kw):
+        super().__init__(**kw)
+        self.stop_s = stop_s
+        self.stop_error = stop_error
+
+    async def stop(self, **kwargs):
+        await asyncio.sleep(self.stop_s)
+        await super().stop(**kwargs)
+        if self.stop_error:
+            raise self.stop_error
+
+
+_START = {"command": "start", "task": "t"}
+_STOP = {"command": "stop"}
+
+
+async def _wait_for_motion(arm):
+    await _wait_until(lambda: arm.moves or arm.stream_points, "the arm to be commanded")
+
+
+async def _running(arm, config=None, **timing):
+    svc = _svc(config=config, deps=_deps(arm=arm), **timing)
+    await svc.do_command(_START)
+    await _wait_for_motion(arm)
+    return svc
+
+
+async def _assert_starts_and_stops(svc, arm):
+    arm.moves.clear()
+    arm.stream_points.clear()
+    assert await svc.do_command(_START) == {"ok": True}
+    await _wait_for_motion(arm)
+    assert await svc.do_command({"command": "set_instruction", "text": "x"}) == {"ok": True}
+    await svc.do_command(_STOP)
+    assert (await _status(svc))["state"] == "stopped"
+
+
+async def test_start_is_refused_while_a_stop_is_finishing():
+    arm = _SlowStopArm(positions=[0.0] * 6)
+    svc = await _running(arm)
+    stopping = asyncio.create_task(svc.do_command(_STOP))
+    await asyncio.sleep(0.05)
+    with pytest.raises(RuntimeError, match="stop is in progress.*try again once it returns"):
+        await svc.do_command(_START)
+    await stopping
+    moves = len(arm.moves)
+    await asyncio.sleep(0.2)
+    assert len(arm.moves) == moves
+    assert (await _status(svc))["state"] == "stopped"
+    arm.stop_s = 0.0
+    await _assert_starts_and_stops(svc, arm)
+
+
+@pytest.mark.parametrize("way", ["arm_stop_raises", "arm_stop_times_out", "stop_cancelled", "stream_close_raises"])
+async def test_start_is_accepted_again_after_a_stop_that_failed(way):
+    arm = _SlowStopArm(positions=[0.0] * 6)
+    svc = await _running(arm, config=_config(arm_write="stream"), rpc_timeout_s=0.5)
+    if way == "arm_stop_raises":
+        arm.stop_error = RuntimeError("no")
+    elif way == "arm_stop_times_out":
+        arm.stop_s = 5.0
+    elif way == "stream_close_raises":
+        close = svc._stream.close
+
+        async def failing_close():
+            await close()
+            raise RuntimeError("close failed")
+
+        svc._stream.close = failing_close
+    stopping = asyncio.create_task(svc.do_command(_STOP))
+    await asyncio.sleep(0.05)
+    if way == "stop_cancelled":
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+    elif way == "stream_close_raises":
+        with pytest.raises(RuntimeError, match="close failed"):
+            await stopping
+    else:
+        await stopping
+    arm.stop_s, arm.stop_error = 0.0, None
+    await _assert_starts_and_stops(svc, arm)
+
+
+async def test_start_is_refused_until_every_overlapping_stop_has_returned():
+    arm = _SlowStopArm(positions=[0.0] * 6)
+    svc = await _running(arm)
+    first = asyncio.create_task(svc.do_command(_STOP))
+    await asyncio.sleep(0.1)
+    second = asyncio.create_task(svc.do_command(_STOP))
+    await first
+    assert not second.done()
+    with pytest.raises(RuntimeError, match="stop is in progress"):
+        await svc.do_command(_START)
+    await second
+    assert (await _status(svc))["state"] == "stopped"
+    await _assert_starts_and_stops(svc, arm)
+
+
+async def test_overlapping_stops_of_a_streamed_run_both_return():
+    arm = _SlowStopArm(stop_s=0.0, positions=[0.0] * 6)
+    svc = await _running(arm, config=_config(arm_write="stream"))
+    close = svc._stream.close
+
+    async def slow_close():
+        await asyncio.sleep(0.1)
+        await close()
+
+    svc._stream.close = slow_close
+    assert await asyncio.gather(svc.do_command(_STOP), svc.do_command(_STOP)) == [{"ok": True}] * 2
+    assert (await _status(svc))["state"] == "stopped"
+
+
+@pytest.mark.parametrize("stop_s", [0.0, 0.5], ids=["stop_returned", "stop_still_running"])
+async def test_a_stop_refuses_a_start_still_waiting_on_a_reconfigure_halt(stop_s):
+    old_arm = _SlowStopArm(positions=[0.0] * 6)
+    new_arm = _SlowStopArm(stop_s=stop_s, positions=[0.0] * 6)
+    svc = await _running(old_arm)
+    svc.reconfigure(_config(), _deps(arm=new_arm))
+    starting = asyncio.create_task(svc.do_command(_START))
+    await asyncio.sleep(0.02)
+    stopping = asyncio.create_task(svc.do_command(_STOP))
+    with pytest.raises(RuntimeError, match="try again once"):
+        await starting
+    await stopping
+    await asyncio.sleep(0.1)
+    assert new_arm.moves == []
+    await _assert_starts_and_stops(svc, new_arm)
+
+
+async def test_start_after_a_stop_during_a_reconfigure_still_waits_for_the_halt():
+    old_arm = _SlowStopArm(positions=[0.0] * 6)
+    new_arm = FakeArm(positions=[0.0] * 6)
+    svc = await _running(old_arm)
+    svc.reconfigure(_config(), _deps(arm=new_arm))
+    await svc.do_command(_STOP)
+    assert old_arm.stopped == 0  # the halt is still under way
+    assert await svc.do_command(_START) == {"ok": True}
+    assert old_arm.stopped == 1
+    await svc.do_command(_STOP)
+
+
+# ---------------------------------------------------------------------------
+# A deliberate end whose cancel comes back as a dropped connection
+# ---------------------------------------------------------------------------
+
+
+class _Drop:
+    """Hangs, and turns the cancel into an ordinary error, as grpclib does."""
+
+    def __init__(self):
+        self.armed = False
+        self.waiting = asyncio.Event()
+
+    async def maybe(self):
+        if not self.armed:
+            return
+        self.armed = False
+        self.waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ConnectionError("connection lost") from None
+
+
+@pytest.mark.parametrize("way_out", ["stop", "reconfigure"])
+@pytest.mark.parametrize("call", ["status", "infer", "get_joint_positions"])
+async def test_a_dropped_connection_on_the_way_out_is_not_an_error(call, way_out):
+    drop = _Drop()
+
+    class Policy(FakePolicyClient):
+        async def do_command(self, command, **kwargs):
+            if command.get("command") == call:
+                await drop.maybe()
+            return await super().do_command(command, **kwargs)
+
+    class Arm(FakeArm):
+        async def get_joint_positions(self, **kwargs):
+            if call == "get_joint_positions":
+                await drop.maybe()
+            return await super().get_joint_positions(**kwargs)
+
+    arm, new_arm = Arm(positions=[0.0] * 6), FakeArm(positions=[0.0] * 6)
+    svc = _svc(deps=_deps(policy=Policy(), arm=arm))
+    drop.armed = call == "status"
+    await svc.do_command(_START)
+    if call != "status":
+        await _wait_for_first_move(arm)
+        drop.armed = True
+    await asyncio.wait_for(drop.waiting.wait(), 2.0)
+    task = svc._task
+    if way_out == "stop":
+        await svc.do_command(_STOP)
+    else:
+        svc.reconfigure(_config(), _deps(arm=new_arm))
+    await asyncio.wait([task], timeout=2.0)
+    await asyncio.sleep(0.05)
+    status = await _status(svc)
+    assert (status["state"], status["last_error"]) == ("stopped" if way_out == "stop" else "idle", "")
+    assert new_arm.stopped == 0
+
+
+async def test_resume_during_the_warm_up_predicts_at_once():
+    policy = _SubtaskPolicy("first", "second")
+    policy.infer_delay_s = 0.2
+    svc, _ = await _self_driven(policy, interval=60.0)
+    await _wait_until(lambda: policy.tasks, "the warm-up infer")
+    await svc.do_command({"command": "resume_self_driven"})
+    await _wait_until(lambda: len(policy.asked) == 2, "an immediate prediction")
+    await svc.do_command(_STOP)

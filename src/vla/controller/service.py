@@ -262,6 +262,10 @@ class VLAController(Generic, EasyResource):
         self._buffer: ReferenceBuffer | None = None
         self._inference: InferenceLoop | None = None
         self._stop_task: asyncio.Task | None = None
+        # `stop` commands (and close()) still running, and how many there have
+        # ever been: see _refuse_start_over_a_stop. Not reset by reconfigure.
+        self._stops_running = 0
+        self._stops_asked = 0
         self._limbs: Limbs | JointLimbs | None = None
         # (sample_t, value) for the gripper channel, written once the arm
         # reaches that row's time; see _write_gripper.
@@ -482,7 +486,15 @@ class VLAController(Generic, EasyResource):
             "subtask_failures": self._instruction.failures,
         }
 
+    def _refuse_start_over_a_stop(self, stops_asked: int) -> None:
+        """A stop goes on stopping the arm and writing the state after the loop
+        task is done, and it outranks any start sent before it returned."""
+        if self._stops_running or self._stops_asked != stops_asked:
+            raise RuntimeError("start: a stop is in progress; try again once it returns")
+
     async def _start(self, command: Mapping[str, Any]) -> dict[str, Any]:
+        stops_asked = self._stops_asked
+        self._refuse_start_over_a_stop(stops_asked)
         # A reconfigure schedules the old run's halt without awaiting it; an
         # arm.stop landing after this start's first move would kill it.
         if self._stop_task is not None and not self._stop_task.done():
@@ -493,6 +505,9 @@ class VLAController(Generic, EasyResource):
                 raise RuntimeError(
                     f"previous halt still pending after {wait_s:.1f}s; refusing to start"
                 ) from None
+        # Again: a stop may have arrived during that wait. No await from here
+        # to create_task, so none can arrive unseen.
+        self._refuse_start_over_a_stop(stops_asked)
         if self._task and not self._task.done():
             raise RuntimeError("already running")
         assert self._cfg is not None
@@ -555,6 +570,14 @@ class VLAController(Generic, EasyResource):
         return {"ok": True}
 
     async def _stop(self) -> None:
+        self._stops_asked += 1
+        self._stops_running += 1
+        try:
+            await self._stop_run()
+        finally:  # however it ends, a raise or a cancel included
+            self._stops_running -= 1
+
+    async def _stop_run(self) -> None:
         # "stopped" is a distinct state from "idle": it means a run was
         # actually halted by this command, not merely that none was ever
         # started (or already halted). Capture that before awaiting the
@@ -580,12 +603,15 @@ class VLAController(Generic, EasyResource):
             # task is done: close() must never race a `wait()` still blocked
             # on that request.
             await self._inference.close()
-        if self._stream is not None:
+        stream = self._stream
+        if stream is not None:
             # Half-close so the driver waits for motion to stop; cancelling the
             # loop task alone does not tear the stream down.
-            await self._stream.close()
-            self._stream_points_sent = self._stream.points_sent
-            self._stream = None
+            await stream.close()
+            # An overlapping stop or a reconfigure may have dropped it meanwhile.
+            if self._stream is stream:
+                self._stream_points_sent = stream.points_sent
+                self._stream = None
         # Dropped with the loop: a stale change must not fire after the stop.
         self._drop_gripper_writes()
         await self._safe_stop_arm()
@@ -915,6 +941,8 @@ class VLAController(Generic, EasyResource):
         # Drop the last run's resolved wiring: a start that fails to resolve must not show it.
         cfg = self._cfg = self._parsed_cfg
         instruction = self._instruction  # reconfigure replaces it
+        # The loop failed on its own, not as the way a stop's cancel surfaced.
+        loop_failed = False
         try:
             specs = await self._await_policy()
             self._specs = dict(specs)
@@ -1091,10 +1119,13 @@ class VLAController(Generic, EasyResource):
                 # against it. A resume during the warm-up is owed one at once.
                 self._restart_refresh(
                     0.0
-                    if instruction.awaiting_prediction
+                    if instruction.prediction_owed
                     else max(0.0, cfg.subtask_interval_s - instruction.age_s())
                 )
                 await self._loop(inference, self._buffer, gripper)
+            except Exception:
+                loop_failed = not instruction.ended  # asked before `finally` ends it
+                raise
             finally:
                 # Every way out of the loop -- a failure, a stop, a reconfigure --
                 # cancels a request poll() fired, which is not on this task's call
@@ -1109,6 +1140,10 @@ class VLAController(Generic, EasyResource):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
+            # A stop or reconfigure ended the run and its cancel came back as this
+            # error. Whoever ended it stops the arm; state and arm are theirs now.
+            if instruction.ended and not loop_failed:
+                raise asyncio.CancelledError from exc
             instruction.end()
             self._state = "error"
             self._last_error = str(exc)
@@ -1283,6 +1318,8 @@ class VLAController(Generic, EasyResource):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if instruction.ended:  # a stop's cancel, surfacing as this error
+                    raise asyncio.CancelledError from exc
                 # Camera reads, observation assembly, the policy call itself,
                 # and an inference that did not land within inference_timeout_s
                 # all surface here (InferenceLoop re-raises a background
