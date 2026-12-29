@@ -23,6 +23,8 @@ class Instruction:
         self.started_self_driven = False
         # Whether the policy is choosing now: a command suspends it until resume().
         self.self_driven = False
+        # resume() asked for a prediction and none has landed since.
+        self.prediction_owed = False
         self.failures = 0
         # The run is over or being stopped. What the run's code and the commands
         # go by: a task's cancellation can be lost (see VLAController._loop).
@@ -40,6 +42,7 @@ class Instruction:
         self.goal = goal
         self.started_self_driven = self.self_driven = self_driven
         self.failures = 0
+        self.prediction_owed = False
         self.ended = False
         self._set(goal, "task")
         self._token += 1
@@ -51,7 +54,7 @@ class Instruction:
 
     def resume(self) -> None:
         """Hand back to the policy. The text stays until a prediction lands."""
-        self.self_driven = self.started_self_driven
+        self.self_driven = self.prediction_owed = self.started_self_driven
         self._token += 1
 
     def end(self) -> None:
@@ -66,6 +69,7 @@ class Instruction:
         if token != self._token:
             return False
         self._set(text, "policy")
+        self.prediction_owed = False
         return True
 
     def fail(self, token: int) -> bool:
